@@ -27,6 +27,7 @@ from app.services.assets import (
     load_group_names,
     normalize_mac,
     sync_entity_tags,
+    validate_nic_parent,
 )
 from app.services.audit import record_audit
 from app.services.scope import apply_scope_filter, require_entity_permission, resolve_scope
@@ -439,23 +440,8 @@ async def update_nic(
         "status": nic.status,
     }
 
-    if body.parent_nic_id is not None:
-        if body.parent_nic_id == nic.id:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="父网卡不能指向自身")
-        parent = (
-            await db.execute(
-                select(NIC).where(
-                    NIC.id == body.parent_nic_id,
-                    NIC.device_id == device.id,
-                    NIC.deleted_at.is_(None),
-                )
-            )
-        ).scalar_one_or_none()
-        if parent is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="父网卡必须属于同一台设备且存在",
-            )
+    await validate_nic_parent(db, nic.id, body.parent_nic_id, device.id)
+    if "parent_nic_id" in body.model_fields_set:
         nic.parent_nic_id = body.parent_nic_id
 
     if body.name is not None:

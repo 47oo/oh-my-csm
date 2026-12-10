@@ -36,6 +36,7 @@ export interface ExcelRowResult {
 }
 
 export interface ExcelPreviewResponse {
+  preview_token: string
   upload_id: string
   mode: ImportMode
   total_rows: number
@@ -107,6 +108,7 @@ export const excelApi = {
     store_unmapped_to_extra: boolean
   }) => api.post<ExcelPreviewResponse>('/excel/preview', payload),
   commit: (payload: {
+    preview_token: string
     upload_id: string
     mode: ImportMode
     conflict_strategy: ConflictStrategy

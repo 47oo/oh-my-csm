@@ -26,6 +26,7 @@ from app.services.excel_engine import (
     run_excel_import,
     save_and_inspect_upload,
 )
+from app.services.import_preview import issue_preview, require_preview
 
 router = APIRouter(prefix="/excel", tags=["Excel 双向批处理"])
 
@@ -72,6 +73,7 @@ async def preview_import(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="缺少 Excel 导入权限")
     res = await run_excel_import(db, auth, body, commit_mode=False)
     assert isinstance(res, ExcelPreviewOut)
+    res.preview_token = issue_preview(body, auth)
     return res
 
 
@@ -83,6 +85,7 @@ async def commit_import(
 ) -> ExcelCommitOut:
     if not auth.has_any_permission("excel:import") and not auth.is_superadmin:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="缺少 Excel 导入权限")
+    require_preview(body, auth)
     res = await run_excel_import(db, auth, body, commit_mode=True)
     assert isinstance(res, ExcelCommitOut)
     return res

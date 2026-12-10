@@ -74,6 +74,7 @@ uv sync --extra dev
 uv run alembic upgrade head
 uv run python -m app.cli seed
 uv run pytest -v
+uv run ruff check .
 uv run uvicorn app.main:app --reload --port 8000
 ```
 
@@ -81,10 +82,24 @@ uv run uvicorn app.main:app --reload --port 8000
 ```bash
 cd frontend
 npm install
+npm test
 npm run dev
 # 生产类型检查与打包
 npm run build
 ```
+
+后端默认使用隔离的 SQLite 内存数据库。验证 PostgreSQL 迁移和真实约束时，可运行：
+
+```bash
+cd backend
+TEST_POSTGRES_URL=postgresql+asyncpg://postgres:password@127.0.0.1:5432/postgres uv run pytest -v
+```
+
+该测试账号需有创建数据库权限；每个用例创建独立的 `csm_test_*` 数据库、执行全部 Alembic 迁移，并在结束后删除自己的数据库，不修改连接 URL 指向的已有数据库内容。
+
+本次升级需要执行 `alembic upgrade head`，新增用户会话版本字段；Docker 启动会自动迁移。修改或重置密码后，旧的 JWT 访问令牌和刷新令牌立即失效，浏览器会使用新密码重新登录。PAT 仍由个人 Token 页面独立管理。
+
+Excel API 调用方必须先调用 `/excel/preview`，再将返回的 `preview_token` 连同原始参数提交到 `/excel/commit`。凭证有效期为 15 分钟，绑定用户、文件内容和导入参数；提交时仍重新检查权限与数据冲突。集群、服务按名称和环境匹配，设备优先按资产编号/SN 匹配，无法唯一识别的同名对象会报告错误。
 
 ### 运维脚本调用示例（PAT）
 在系统右上角「个人 API Token」生成一个 `read_only` Token 后即可直接查询台账：

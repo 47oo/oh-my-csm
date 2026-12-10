@@ -62,7 +62,9 @@ async def _resolve_target_scope(
                 select(Device).where(Device.id == nic.device_id, Device.deleted_at.is_(None))
             )
         ).scalar_one_or_none()
-        return (dev.group_id if dev else None), f"nic:{dev.hostname if dev else nic.device_id}:{nic.name}"
+        if dev is None:
+            raise HTTPException(status_code=404, detail="所属设备不存在")
+        return dev.group_id, f"nic:{dev.hostname}:{nic.name}"
 
     if target_type == "service":
         obj = (
@@ -112,7 +114,7 @@ async def list_credentials(
         .scalars()
         .all()
     )
-    return [CredentialOut.model_validate(r) for r in rows]
+    return [CredentialOut.model_validate(r).model_copy(update={"group_id": group_id}) for r in rows]
 
 
 @router.post("", response_model=CredentialOut, status_code=status.HTTP_201_CREATED)
@@ -150,7 +152,7 @@ async def create_credential(
         target_type="credential",
         target_id=cred.id,
         target_label=f"{target_label} ({cred.purpose})",
-        group_id=cred.group_id,
+        group_id=group_id,
         after={
             "target_type": cred.target_type,
             "target_id": cred.target_id,
@@ -177,10 +179,12 @@ async def update_credential(
     ).scalar_one_or_none()
     if cred is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="凭据不存在")
+    group_id, _ = await _resolve_target_scope(db, cred.target_type, cred.target_id)
     await require_entity_permission(
-        db, auth, cred.target_type, cred.target_id, cred.group_id, "credential:manage"
+        db, auth, cred.target_type, cred.target_id, group_id, "credential:manage"
     )
 
+    cred.group_id = group_id
     before = {"purpose": cred.purpose, "username": cred.username, "notes": cred.notes}
     if body.purpose is not None:
         cred.purpose = body.purpose.strip()
@@ -209,7 +213,7 @@ async def update_credential(
         target_type="credential",
         target_id=cred.id,
         target_label=f"{cred.target_type}:{cred.target_id} ({cred.purpose})",
-        group_id=cred.group_id,
+        group_id=group_id,
         before=before,
         after=after,
         auth=auth,
@@ -230,10 +234,12 @@ async def delete_credential(
     ).scalar_one_or_none()
     if cred is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="凭据不存在")
+    group_id, _ = await _resolve_target_scope(db, cred.target_type, cred.target_id)
     await require_entity_permission(
-        db, auth, cred.target_type, cred.target_id, cred.group_id, "credential:manage"
+        db, auth, cred.target_type, cred.target_id, group_id, "credential:manage"
     )
 
+    cred.group_id = group_id
     cred.deleted_at = utc_now()
     cred.updated_by = auth.user.id
     await db.flush()
@@ -244,7 +250,7 @@ async def delete_credential(
         target_type="credential",
         target_id=cred.id,
         target_label=f"{cred.target_type}:{cred.target_id} ({cred.purpose})",
-        group_id=cred.group_id,
+        group_id=group_id,
         before={"purpose": cred.purpose, "username": cred.username},
         auth=auth,
     )
@@ -266,11 +272,12 @@ async def reveal_credential(
     if cred is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="凭据不存在")
 
+    group_id, _ = await _resolve_target_scope(db, cred.target_type, cred.target_id)
     await require_entity_permission(
-        db, auth, cred.target_type, cred.target_id, cred.group_id, "asset:read"
+        db, auth, cred.target_type, cred.target_id, group_id, "asset:read"
     )
     await require_entity_permission(
-        db, auth, cred.target_type, cred.target_id, cred.group_id, "credential:reveal"
+        db, auth, cred.target_type, cred.target_id, group_id, "credential:reveal"
     )
 
     cipher = CredentialCipher.from_settings()
@@ -289,7 +296,7 @@ async def reveal_credential(
         target_type="credential",
         target_id=cred.id,
         target_label=f"{cred.target_type}:{cred.target_id} ({cred.purpose})",
-        group_id=cred.group_id,
+        group_id=group_id,
         after={"purpose": cred.purpose, "username": cred.username, "revealed": True},
         auth=auth,
     )

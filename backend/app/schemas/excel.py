@@ -35,6 +35,7 @@ class ExcelUploadOut(BaseModel):
 
 
 class ExcelPreviewRequest(BaseModel):
+    preview_token: str | None = None
     upload_id: str
     mode: ImportMode
     conflict_strategy: ConflictStrategy = "merge_non_empty"
@@ -56,6 +57,7 @@ class ExcelRowResult(BaseModel):
 
 
 class ExcelPreviewOut(BaseModel):
+    preview_token: str | None = None
     upload_id: str
     mode: ImportMode
     total_rows: int

@@ -169,13 +169,13 @@ async def test_global_search_batch_ops_recycle_bin_and_dashboard_alerts(
             headers=hdr,
         )
     ).json()
-    ip1 = (
-        await client.post(
-            "/api/v1/ips",
-            json={"ip_address": "10.88.1.2", "usage": "pay-app-01 业务"},
-            headers=hdr,
-        )
-    ).json()
+    ip_response = await client.post(
+        "/api/v1/ips",
+        json={"ip_address": "10.88.1.2", "usage": "pay-app-01 业务"},
+        headers=hdr,
+    )
+    assert ip_response.status_code == 201, ip_response.text
+    ip1 = ip_response.json()
     expiring_ssl = (datetime.now(timezone.utc) + timedelta(days=10)).isoformat()
     url1 = (
         await client.post(

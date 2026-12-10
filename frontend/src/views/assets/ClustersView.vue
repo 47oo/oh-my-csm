@@ -1,14 +1,9 @@
 <script setup lang="ts">
+import RemoteAssetSelect from '@/components/RemoteAssetSelect.vue'
 import { h, onMounted, reactive, ref } from 'vue'
 import { NButton, NPopconfirm, NSpace, NTag, useMessage, type DataTableColumns } from 'naive-ui'
-import {
-  clusterApi,
-  deviceApi,
-  type ClusterItem,
-  type ClusterMemberItem,
-  type DeviceItem,
-} from '@/api/assets'
-import { roleApi, userApi, type RoleItem, type UserItem } from '@/api/system'
+import { clusterApi, type ClusterItem, type ClusterMemberItem } from '@/api/assets'
+import { roleApi, type RoleItem } from '@/api/system'
 import { extractErrorMessage } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import { useOptionsStore } from '@/stores/options'
@@ -42,7 +37,6 @@ const form = reactive({
 
 const attachModalOpen = ref(false)
 const attachCluster = ref<ClusterItem | null>(null)
-const allDevices = ref<DeviceItem[]>([])
 const attachForm = reactive({ device_id: null as number | null, node_role: '' })
 
 const drawerOpen = ref(false)
@@ -53,7 +47,6 @@ const memberDrawerOpen = ref(false)
 const memberLoading = ref(false)
 const activeCluster = ref<ClusterItem | null>(null)
 const members = ref<ClusterMemberItem[]>([])
-const allUsers = ref<UserItem[]>([])
 const allRoles = ref<RoleItem[]>([])
 const memberForm = reactive({ user_id: null as number | null, role_id: null as number | null })
 
@@ -154,11 +147,6 @@ async function openAttachDevice(row: ClusterItem) {
   attachForm.device_id = null
   attachForm.node_role = ''
   attachModalOpen.value = true
-  try {
-    allDevices.value = (await deviceApi.list({ page: 1, page_size: 200 })).data.items
-  } catch {
-    allDevices.value = []
-  }
 }
 
 async function submitAttachDevice() {
@@ -186,13 +174,11 @@ async function openMembers(row: ClusterItem) {
   memberForm.user_id = null
   memberForm.role_id = null
   try {
-    const [mRes, uRes, rRes] = await Promise.all([
+    const [mRes, rRes] = await Promise.all([
       clusterApi.listMembers(row.id),
-      userApi.list({ page: 1, page_size: 200 }),
       roleApi.list(),
     ])
     members.value = mRes.data
-    allUsers.value = uRes.data.items
     allRoles.value = rRes.data.filter((r) => r.code !== 'super_admin')
     const viewer = allRoles.value.find((r) => r.code === 'viewer')
     memberForm.role_id = viewer?.id ?? allRoles.value[0]?.id ?? null
@@ -364,10 +350,10 @@ onMounted(loadData)
     <n-modal v-model:show="attachModalOpen" preset="card" :title="`关联设备 · ${attachCluster?.name || ''}`" class="w-440px">
       <n-form label-placement="left" label-width="80">
         <n-form-item label="选择设备" required>
-          <n-select
+          <RemoteAssetSelect
             v-model:value="attachForm.device_id"
             filterable
-            :options="allDevices.map((d) => ({ label: `${d.hostname} (${d.primary_ips[0] || d.device_type})`, value: d.id }))"
+            entity="devices"
           />
         </n-form-item>
         <n-form-item label="节点角色">
@@ -388,11 +374,11 @@ onMounted(loadData)
           授予用户此集群的访问角色后，该用户将自动穿透访问此集群下挂载的设备、网卡、IP/VIP、服务及 URL（与运维分组权限取并集）。
         </div>
         <div class="flex gap-2 mb-4">
-          <n-select
+          <RemoteAssetSelect
             v-model:value="memberForm.user_id"
             filterable
             placeholder="选择用户"
-            :options="allUsers.map((u) => ({ label: `${u.display_name} (${u.username})`, value: u.id }))"
+            entity="users"
           />
           <n-select
             v-model:value="memberForm.role_id"

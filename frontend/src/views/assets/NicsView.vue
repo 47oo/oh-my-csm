@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, h, onMounted, reactive, ref } from 'vue'
+import RemoteAssetSelect from '@/components/RemoteAssetSelect.vue'
+import { h, onMounted, reactive, ref, watch } from 'vue'
 import { NButton, NPopconfirm, NSpace, NTag, useMessage, type DataTableColumns } from 'naive-ui'
-import { deviceApi, nicApi, type DeviceItem, type NicItem } from '@/api/assets'
+import { nicApi, type NicItem } from '@/api/assets'
 import { extractErrorMessage } from '@/api/client'
 import { useOptionsStore } from '@/stores/options'
 import AssetDetailDrawer from '@/components/AssetDetailDrawer.vue'
@@ -11,7 +12,6 @@ const message = useMessage()
 
 const loading = ref(false)
 const items = ref<NicItem[]>([])
-const devices = ref<DeviceItem[]>([])
 const total = ref(0)
 const filters = reactive({ q: '', device_id: null as number | null, nic_type: null as string | null, page: 1 })
 
@@ -34,29 +34,23 @@ const form = reactive({
 const drawerOpen = ref(false)
 const inspectId = ref<number | null>(null)
 
-const sameDeviceParentOptions = computed(() =>
-  items.value
-    .filter((n) => n.device_id === form.device_id && n.id !== editing.value?.id)
-    .map((n) => ({ label: `${n.name} (${n.nic_type})`, value: n.id })),
-)
+watch(() => form.device_id, () => {
+  if (!editing.value) form.parent_nic_id = null
+})
 
 async function loadData() {
   loading.value = true
   try {
     await options.ensureLoaded()
-    const [nRes, dRes] = await Promise.all([
-      nicApi.list({
+    const nRes = await nicApi.list({
         q: filters.q || undefined,
         device_id: filters.device_id || undefined,
         nic_type: filters.nic_type || undefined,
         page: filters.page,
         page_size: 20,
-      }),
-      deviceApi.list({ page: 1, page_size: 200 }),
-    ])
+      })
     items.value = nRes.data.items
     total.value = nRes.data.total
-    devices.value = dRes.data.items
   } catch (err) {
     message.error(extractErrorMessage(err, '加载网卡失败'))
   } finally {
@@ -195,13 +189,13 @@ onMounted(loadData)
     <template #header-extra>
       <n-space>
         <n-input v-model:value="filters.q" placeholder="搜索网卡/MAC/交换机口/主机名" clearable class="w-210px" @keyup.enter="loadData" />
-        <n-select
+        <RemoteAssetSelect
           v-model:value="filters.device_id"
           clearable
           filterable
           placeholder="按设备筛选"
           class="w-160px"
-          :options="devices.map((d) => ({ label: d.hostname, value: d.id }))"
+          entity="devices"
         />
         <n-select v-model:value="filters.nic_type" clearable placeholder="网卡类型" class="w-130px" :options="options.dictOptions('nic_type')" />
         <n-button @click="() => { filters.page = 1; loadData() }">查询</n-button>
@@ -217,11 +211,11 @@ onMounted(loadData)
     <n-modal v-model:show="modalOpen" preset="card" :title="editing ? '编辑网卡' : '新建网卡'" class="w-540px">
       <n-form label-placement="left" label-width="95">
         <n-form-item label="所属设备" required>
-          <n-select
+          <RemoteAssetSelect
             v-model:value="form.device_id"
             filterable
             :disabled="Boolean(editing)"
-            :options="devices.map((d) => ({ label: d.hostname, value: d.id }))"
+            entity="devices"
           />
         </n-form-item>
         <n-form-item label="网卡名称" required>
@@ -231,11 +225,11 @@ onMounted(loadData)
           <n-select v-model:value="form.nic_type" :options="options.dictOptions('nic_type')" />
         </n-form-item>
         <n-form-item label="上级聚合口">
-          <n-select
+          <RemoteAssetSelect
             v-model:value="form.parent_nic_id"
             clearable
             placeholder="如该口是 Bond 成员，请选择对应的 bond0"
-            :options="sameDeviceParentOptions"
+            entity="nics" :params="{ device_id: form.device_id }" :disabled="!form.device_id" :exclude-ids="editing ? [editing.id] : []"
           />
         </n-form-item>
         <n-form-item label="MAC 地址">

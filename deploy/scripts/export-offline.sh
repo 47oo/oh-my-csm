@@ -14,7 +14,7 @@ if [ -f "${DEPLOY_DIR}/.env" ]; then
 else
   POSTGRES_PASSWORD="offline_build_placeholder" \
   JWT_SECRET_KEY="offline_build_placeholder" \
-  CREDENTIAL_MASTER_KEY="offline_build_placeholder" \
+  CSM_SECRET_KEYS='{}' \
   docker compose -f "${DEPLOY_DIR}/docker-compose.yml" build
 fi
 

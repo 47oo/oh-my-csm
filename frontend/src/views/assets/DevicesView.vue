@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import RemoteAssetSelect from '@/components/RemoteAssetSelect.vue'
 import { h, onMounted, reactive, ref } from 'vue'
 import { NButton, NPopconfirm, NSpace, NTag, useMessage, type DataTableColumns } from 'naive-ui'
-import { clusterApi, deviceApi, type ClusterItem, type DeviceItem } from '@/api/assets'
+import { deviceApi, type DeviceItem } from '@/api/assets'
 import { extractErrorMessage } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import { useOptionsStore } from '@/stores/options'
@@ -15,7 +16,6 @@ const message = useMessage()
 const loading = ref(false)
 const items = ref<DeviceItem[]>([])
 const selectedIds = ref<number[]>([])
-const clusters = ref<ClusterItem[]>([])
 const total = ref(0)
 const filters = reactive({
   q: '',
@@ -53,20 +53,16 @@ async function loadData() {
   loading.value = true
   try {
     await options.ensureLoaded()
-    const [dRes, cRes] = await Promise.all([
-      deviceApi.list({
+    const dRes = await deviceApi.list({
         q: filters.q || undefined,
         device_type: filters.device_type || undefined,
         env: filters.env || undefined,
         group_id: filters.group_id || undefined,
         page: filters.page,
         page_size: 20,
-      }),
-      clusterApi.list({ page: 1, page_size: 200 }),
-    ])
+      })
     items.value = dRes.data.items
     total.value = dRes.data.total
-    clusters.value = cRes.data.items
   } catch (err) {
     message.error(extractErrorMessage(err, '加载设备失败'))
   } finally {
@@ -101,11 +97,8 @@ function openCreate() {
 
 function openEdit(row: DeviceItem) {
   editing.value = row
-  const visibleClusterSet = new Set(clusters.value.map((c) => c.id))
-  const allClusterIds = row.cluster_ids?.length
-    ? row.cluster_ids
-    : clusters.value.filter((c) => row.cluster_names.includes(c.name)).map((c) => c.id)
-  hiddenClusterIds.value = allClusterIds.filter((id) => !visibleClusterSet.has(id))
+  const allClusterIds = row.cluster_ids || []
+  hiddenClusterIds.value = []
   Object.assign(form, {
     hostname: row.hostname,
     asset_code: row.asset_code || '',
@@ -120,7 +113,7 @@ function openEdit(row: DeviceItem) {
     rack_location: row.rack_location || '',
     owner: row.owner || '',
     description: row.description || '',
-    cluster_ids: allClusterIds.filter((id) => visibleClusterSet.has(id)),
+    cluster_ids: allClusterIds,
     tag_ids: row.tags.map((t) => t.id),
   })
   modalOpen.value = true
@@ -306,7 +299,7 @@ onMounted(loadData)
           </n-form-item>
         </div>
         <n-form-item label="所属集群">
-          <n-select v-model:value="form.cluster_ids" multiple filterable :options="clusters.map((c) => ({ label: c.name, value: c.id }))" />
+          <RemoteAssetSelect v-model:value="form.cluster_ids" multiple filterable entity="clusters" />
         </n-form-item>
         <n-form-item label="标签">
           <n-select v-model:value="form.tag_ids" multiple :options="options.tags.map((t) => ({ label: t.name, value: t.id }))" />

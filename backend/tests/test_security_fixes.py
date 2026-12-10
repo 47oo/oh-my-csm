@@ -6,6 +6,7 @@ import io
 
 import pytest
 from httpx import AsyncClient
+from import_helpers import preview_and_commit
 from openpyxl import Workbook, load_workbook
 
 
@@ -271,8 +272,8 @@ async def test_security_cross_boundary_attachment_excel_recycle_and_role_guards(
         headers=a_hdr,
     )
     assert up.status_code == 200
-    commit = await client.post(
-        "/api/v1/excel/commit",
+    commit = await preview_and_commit(
+            client,
         json={
             "upload_id": up.json()["upload_id"],
             "mode": "multi_sheet",

@@ -54,6 +54,8 @@ def create_access_token(
     subject: int,
     username: str,
     expires_delta: timedelta | None = None,
+    *,
+    session_version: int = 0,
 ) -> tuple[str, str, datetime]:
     settings = get_settings()
     now = utc_now()
@@ -61,6 +63,7 @@ def create_access_token(
     jti = uuid.uuid4().hex
     payload: dict[str, Any] = {
         "sub": str(subject),
+        "session_version": session_version,
         "username": username,
         "type": "access",
         "jti": jti,
@@ -75,6 +78,8 @@ def create_refresh_token(
     subject: int,
     username: str,
     expires_delta: timedelta | None = None,
+    *,
+    session_version: int = 0,
 ) -> tuple[str, str, datetime]:
     settings = get_settings()
     now = utc_now()
@@ -82,6 +87,7 @@ def create_refresh_token(
     jti = uuid.uuid4().hex
     payload: dict[str, Any] = {
         "sub": str(subject),
+        "session_version": session_version,
         "username": username,
         "type": "refresh",
         "jti": jti,

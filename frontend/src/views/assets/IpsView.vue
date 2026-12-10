@@ -1,19 +1,8 @@
 <script setup lang="ts">
-import { computed, h, onMounted, reactive, ref } from 'vue'
+import RemoteAssetSelect from '@/components/RemoteAssetSelect.vue'
+import { h, onMounted, reactive, ref } from 'vue'
 import { NButton, NPopconfirm, NSpace, NTag, useMessage, type DataTableColumns } from 'naive-ui'
-import {
-  clusterApi,
-  ipApi,
-  nicApi,
-  serviceApi,
-  subnetApi,
-  type ClusterItem,
-  type IpItem,
-  type NicItem,
-  type ServiceItem,
-  type SubnetItem,
-  type VipBindingItem,
-} from '@/api/assets'
+import { ipApi, subnetApi, type IpItem, type SubnetItem, type VipBindingItem } from '@/api/assets'
 import { extractErrorMessage } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import { useOptionsStore } from '@/stores/options'
@@ -28,9 +17,6 @@ const loading = ref(false)
 const items = ref<IpItem[]>([])
 const selectedIds = ref<number[]>([])
 const subnets = ref<SubnetItem[]>([])
-const nics = ref<NicItem[]>([])
-const clusters = ref<ClusterItem[]>([])
-const services = ref<ServiceItem[]>([])
 const total = ref(0)
 
 const filters = reactive({
@@ -71,15 +57,6 @@ const vipForm = reactive({
   description: '',
 })
 
-const vipTargetOptions = computed(() => {
-  if (vipForm.target_type === 'nic') {
-    return nics.value.map((n) => ({ label: `${n.device_hostname}:${n.name}`, value: n.id }))
-  }
-  if (vipForm.target_type === 'cluster') {
-    return clusters.value.map((c) => ({ label: c.name, value: c.id }))
-  }
-  return services.value.map((s) => ({ label: s.name, value: s.id }))
-})
 
 const drawerOpen = ref(false)
 const inspectId = ref<number | null>(null)
@@ -88,8 +65,7 @@ async function loadData() {
   loading.value = true
   try {
     await options.ensureLoaded()
-    const [ipRes, subRes, nicRes, clRes] = await Promise.all([
-      ipApi.list({
+    const ipRes = await ipApi.list({
         q: filters.q || undefined,
         network_zone_id: filters.network_zone_id || undefined,
         subnet_id: filters.subnet_id || undefined,
@@ -97,16 +73,9 @@ async function loadData() {
         status: filters.status || undefined,
         page: filters.page,
         page_size: 20,
-      }),
-      subnetApi.list({ page: 1, page_size: 200 }),
-      nicApi.list({ page: 1, page_size: 200 }),
-      clusterApi.list({ page: 1, page_size: 200 }),
-    ])
+      })
     items.value = ipRes.data.items
     total.value = ipRes.data.total
-    subnets.value = subRes.data.items
-    nics.value = nicRes.data.items
-    clusters.value = clRes.data.items
   } catch (err) {
     message.error(extractErrorMessage(err, '加载 IP 台账失败'))
   } finally {
@@ -151,7 +120,8 @@ function openEdit(row: IpItem) {
   modalOpen.value = true
 }
 
-function handleSubnetChange(subnetId: number | null) {
+function handleSubnetChange(subnetId: number | number[] | null) {
+  if (Array.isArray(subnetId)) return
   if (!editing.value && subnetId !== null) {
     const matched = subnets.value.find((s) => s.id === subnetId)
     if (matched) {
@@ -241,14 +211,8 @@ async function openVipBindings(row: IpItem) {
   vipModalOpen.value = true
   vipForm.target_id = null
   try {
-    const [dRes, cRes, sRes] = await Promise.all([
-      ipApi.detail(row.id),
-      clusterApi.list({ page: 1, page_size: 200 }),
-      serviceApi.list({ page: 1, page_size: 200 }),
-    ])
+    const dRes = await ipApi.detail(row.id)
     vipBindings.value = dRes.data.vip_bindings
-    clusters.value = cRes.data.items
-    services.value = sRes.data.items
   } catch (err) {
     message.error(extractErrorMessage(err, '加载 VIP 绑定失败'))
   }
@@ -356,13 +320,13 @@ onMounted(loadData)
     <template #header-extra>
       <n-space>
         <n-input v-model:value="filters.q" placeholder="搜索 IP / 用途 / 备注" clearable class="w-180px" @keyup.enter="loadData" />
-        <n-select
+        <RemoteAssetSelect
           v-model:value="filters.subnet_id"
           clearable
           filterable
           placeholder="所属网段"
           class="w-160px"
-          :options="subnets.map((s) => ({ label: `${s.cidr} (${s.name})`, value: s.id }))"
+          entity="subnets" @selected="row => { subnets = [...subnets.filter(s => s.id !== row.id), row as any] }"
         />
         <n-select
           v-model:value="filters.ip_type"
@@ -406,12 +370,12 @@ onMounted(loadData)
     <n-modal v-model:show="modalOpen" preset="card" :title="editing ? '编辑 IP' : '录入 IP'" class="w-540px">
       <n-form label-placement="left" label-width="90">
         <n-form-item label="所属网段">
-          <n-select
+          <RemoteAssetSelect
             v-model:value="form.subnet_id"
             clearable
             filterable
             placeholder="选择网段可留空 IP 自动分配，或留空按最长前缀匹配"
-            :options="subnets.map((s) => ({ label: `${s.cidr} (${s.name})`, value: s.id }))"
+            entity="subnets" @selected="row => { subnets = [...subnets.filter(s => s.id !== row.id), row as any] }"
             @update:value="handleSubnetChange"
           />
         </n-form-item>
@@ -450,21 +414,21 @@ onMounted(loadData)
           />
         </n-form-item>
         <n-form-item v-if="!editing && (form.ip_type === 'vip' || !form.nic_id)" label="归属集群">
-          <n-select
+          <RemoteAssetSelect
             v-model:value="form.cluster_id"
             clearable
             filterable
             placeholder="未绑网卡或录入 VIP 时可绑定到目标集群"
-            :options="clusters.map((c) => ({ label: c.name, value: c.id }))"
+            entity="clusters"
           />
         </n-form-item>
         <n-form-item label="绑定网卡">
-          <n-select
+          <RemoteAssetSelect
             v-model:value="form.nic_id"
             clearable
             filterable
             placeholder="普通主机 IP 建议绑定到具体设备网卡"
-            :options="nics.map((n) => ({ label: `${n.device_hostname}:${n.name}`, value: n.id }))"
+            entity="nics"
           />
         </n-form-item>
         <n-form-item label="为主 IP">
@@ -503,7 +467,7 @@ onMounted(loadData)
           ]"
           @update:value="vipForm.target_id = null"
         />
-        <n-select v-model:value="vipForm.target_id" filterable placeholder="选择目标对象" :options="vipTargetOptions" />
+        <RemoteAssetSelect v-model:value="vipForm.target_id" filterable placeholder="选择目标对象" :entity="vipForm.target_type === 'nic' ? 'nics' : vipForm.target_type === 'cluster' ? 'clusters' : 'services'" />
         <n-input v-model:value="vipForm.role" placeholder="角色(master/backup)" class="w-130px" />
         <n-button type="primary" @click="handleAddVipBinding">添加</n-button>
       </div>

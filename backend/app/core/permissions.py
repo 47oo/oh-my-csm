@@ -381,6 +381,9 @@ async def _authenticate_request(
             detail="用户不存在或已禁用",
         )
 
+    if payload.get("session_version", 0) != user.session_version:
+        raise HTTPException(status_code=401, detail="密码已变更，请重新登录")
+
     if user.must_change_password and not allow_must_change_password:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

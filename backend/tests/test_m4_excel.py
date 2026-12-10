@@ -6,6 +6,7 @@ import io
 
 import pytest
 from httpx import AsyncClient
+from import_helpers import preview_and_commit
 from openpyxl import Workbook, load_workbook
 
 
@@ -77,8 +78,8 @@ async def test_standard_6sheet_template_preview_commit_and_export(client: AsyncC
 
     # 4. Commit import
     committed = (
-        await client.post(
-            "/api/v1/excel/commit",
+        await preview_and_commit(
+            client,
             json={"upload_id": upload_id, "mode": "multi_sheet"},
             headers=hdr,
         )
@@ -154,8 +155,8 @@ async def test_wide_table_column_mapping_and_error_report(client: AsyncClient, a
 
     # All-or-nothing mode rolls back on invalid IP
     rolled = (
-        await client.post(
-            "/api/v1/excel/commit",
+        await preview_and_commit(
+            client,
             json={
                 "upload_id": upload_id,
                 "mode": "wide_table",
@@ -172,8 +173,8 @@ async def test_wide_table_column_mapping_and_error_report(client: AsyncClient, a
 
     # Skip-errors mode imports valid entities AND allows downloading error report xlsx!
     partial = (
-        await client.post(
-            "/api/v1/excel/commit",
+        await preview_and_commit(
+            client,
             json={
                 "upload_id": upload_id,
                 "mode": "wide_table",

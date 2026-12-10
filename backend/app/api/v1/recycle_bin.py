@@ -60,6 +60,10 @@ def _describe_deleted(entity_type: str, obj: Any) -> tuple[str, str | None]:
 
 
 async def _item_group_id(db: AsyncSession, entity_type: str, obj: Any) -> int | None:
+    if entity_type == "credential":
+        target_model = RECYCLE_MODELS.get(obj.target_type)
+        target = await db.get(target_model, obj.target_id) if target_model else None
+        return await _item_group_id(db, obj.target_type, target) if target else None
     if entity_type == "nic":
         return (
             await db.execute(select(Device.group_id).where(Device.id == obj.device_id))

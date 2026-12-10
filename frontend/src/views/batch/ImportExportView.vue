@@ -166,6 +166,7 @@ async function runCommitImport() {
   committing.value = true
   try {
     const res = await excelApi.commit({
+      preview_token: previewResult.value!.preview_token,
       upload_id: uploadInfo.value.upload_id,
       mode: importCfg.mode,
       conflict_strategy: importCfg.conflict_strategy,

@@ -79,8 +79,6 @@ async def seed_all(db: AsyncSession, force_reset_admin_password: bool = False) -
             )
             db.add(role)
             stats["roles"] += 1
-        else:
-            role.permissions = list(role_def["permissions"])
         await db.flush()
         role_map[role.code] = role
 
@@ -153,6 +151,7 @@ async def seed_all(db: AsyncSession, force_reset_admin_password: bool = False) -
         await db.flush()
         stats["admins"] += 1
     elif force_reset_admin_password:
+        admin.session_version += 1
         admin.password_hash = hash_password(settings.initial_admin_password)
         admin.must_change_password = True
         admin.failed_login_attempts = 0

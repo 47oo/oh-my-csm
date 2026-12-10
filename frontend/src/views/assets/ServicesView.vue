@@ -1,17 +1,8 @@
 <script setup lang="ts">
+import RemoteAssetSelect from '@/components/RemoteAssetSelect.vue'
 import { h, onMounted, reactive, ref } from 'vue'
 import { NButton, NPopconfirm, NSpace, NTag, useMessage, type DataTableColumns } from 'naive-ui'
-import {
-  clusterApi,
-  deviceApi,
-  ipApi,
-  serviceApi,
-  type ClusterItem,
-  type DeviceItem,
-  type IpItem,
-  type ServiceEndpointItem,
-  type ServiceItem,
-} from '@/api/assets'
+import { serviceApi, type ServiceEndpointItem, type ServiceItem } from '@/api/assets'
 import { extractErrorMessage } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import { useOptionsStore } from '@/stores/options'
@@ -49,9 +40,6 @@ const form = reactive({
 const epDrawerOpen = ref(false)
 const activeService = ref<ServiceItem | null>(null)
 const endpoints = ref<ServiceEndpointItem[]>([])
-const clusters = ref<ClusterItem[]>([])
-const devices = ref<DeviceItem[]>([])
-const ips = ref<IpItem[]>([])
 const epForm = reactive({
   cluster_id: null as number | null,
   device_id: null as number | null,
@@ -70,19 +58,15 @@ async function loadData() {
   loading.value = true
   try {
     await options.ensureLoaded()
-    const [res, cRes] = await Promise.all([
-      serviceApi.list({
+    const res = await serviceApi.list({
         q: filters.q || undefined,
         service_type: filters.service_type || undefined,
         env: filters.env || undefined,
         page: filters.page,
         page_size: 20,
-      }),
-      clusterApi.list({ page: 1, page_size: 200 }),
-    ])
+      })
     items.value = res.data.items
     total.value = res.data.total
-    clusters.value = cRes.data.items
   } catch (err) {
     message.error(extractErrorMessage(err, '加载服务列表失败'))
   } finally {
@@ -172,16 +156,8 @@ async function openEndpoints(row: ServiceItem) {
   activeService.value = row
   epDrawerOpen.value = true
   try {
-    const [dRes, cRes, devRes, ipRes] = await Promise.all([
-      serviceApi.detail(row.id),
-      clusterApi.list({ page: 1, page_size: 200 }),
-      deviceApi.list({ page: 1, page_size: 200 }),
-      ipApi.list({ page: 1, page_size: 200 }),
-    ])
+    const dRes = await serviceApi.detail(row.id)
     endpoints.value = dRes.data.endpoints
-    clusters.value = cRes.data.items
-    devices.value = devRes.data.items
-    ips.value = ipRes.data.items
   } catch (err) {
     message.error(extractErrorMessage(err, '加载端点失败'))
   }
@@ -313,12 +289,12 @@ onMounted(loadData)
           <n-select v-model:value="form.group_id" clearable :options="options.groups.map((g) => ({ label: g.name, value: g.id }))" />
         </n-form-item>
         <n-form-item v-if="!editing" label="部署集群">
-          <n-select
+          <RemoteAssetSelect
             v-model:value="form.cluster_ids"
             multiple
             filterable
             placeholder="可选，集群级权限用户需关联至少一个有写权限的集群"
-            :options="clusters.map((c) => ({ label: c.name, value: c.id }))"
+            entity="clusters"
           />
         </n-form-item>
         <n-form-item label="环境">
@@ -355,9 +331,9 @@ onMounted(loadData)
       <n-drawer-content :title="`运行端点管理 · ${activeService?.name || ''}`">
         <div class="p-3 bg-slate-50 rounded border border-slate-200 mb-4 space-y-2">
           <div class="grid grid-cols-3 gap-2">
-            <n-select v-model:value="epForm.cluster_id" clearable filterable placeholder="关联集群" :options="clusters.map((c) => ({ label: c.name, value: c.id }))" />
-            <n-select v-model:value="epForm.device_id" clearable filterable placeholder="关联设备" :options="devices.map((d) => ({ label: d.hostname, value: d.id }))" />
-            <n-select v-model:value="epForm.ip_id" clearable filterable placeholder="监听 IP" :options="ips.map((i) => ({ label: i.ip_address, value: i.id }))" />
+            <RemoteAssetSelect v-model:value="epForm.cluster_id" clearable filterable placeholder="关联集群" entity="clusters" />
+            <RemoteAssetSelect v-model:value="epForm.device_id" clearable filterable placeholder="关联设备" entity="devices" />
+            <RemoteAssetSelect v-model:value="epForm.ip_id" clearable filterable placeholder="监听 IP" entity="ips" />
           </div>
           <div class="grid grid-cols-4 gap-2">
             <n-select v-model:value="epForm.protocol" :options="options.dictOptions('protocol')" />

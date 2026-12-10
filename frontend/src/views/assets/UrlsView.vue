@@ -1,14 +1,8 @@
 <script setup lang="ts">
+import RemoteAssetSelect from '@/components/RemoteAssetSelect.vue'
 import { h, onMounted, reactive, ref } from 'vue'
 import { NButton, NPopconfirm, NSpace, NTag, useMessage, type DataTableColumns } from 'naive-ui'
-import {
-  ipApi,
-  serviceApi,
-  urlApi,
-  type IpItem,
-  type ServiceItem,
-  type UrlItem,
-} from '@/api/assets'
+import { urlApi, type UrlItem } from '@/api/assets'
 import { extractErrorMessage } from '@/api/client'
 import { useOptionsStore } from '@/stores/options'
 import AssetDetailDrawer from '@/components/AssetDetailDrawer.vue'
@@ -20,8 +14,6 @@ const message = useMessage()
 const loading = ref(false)
 const items = ref<UrlItem[]>([])
 const selectedIds = ref<number[]>([])
-const services = ref<ServiceItem[]>([])
-const ips = ref<IpItem[]>([])
 const total = ref(0)
 
 const filters = reactive({
@@ -56,8 +48,7 @@ async function loadData() {
   loading.value = true
   try {
     await options.ensureLoaded()
-    const [uRes, sRes, ipRes] = await Promise.all([
-      urlApi.list({
+    const uRes = await urlApi.list({
         q: filters.q || undefined,
         domain: filters.domain || undefined,
         access_type: filters.access_type || undefined,
@@ -65,14 +56,9 @@ async function loadData() {
         expiring_days: filters.expiring_days || undefined,
         page: filters.page,
         page_size: 20,
-      }),
-      serviceApi.list({ page: 1, page_size: 200 }),
-      ipApi.list({ page: 1, page_size: 200 }),
-    ])
+      })
     items.value = uRes.data.items
     total.value = uRes.data.total
-    services.value = sRes.data.items
-    ips.value = ipRes.data.items
   } catch (err) {
     message.error(extractErrorMessage(err, '加载 URL 台账失败'))
   } finally {
@@ -313,10 +299,10 @@ onMounted(loadData)
           </n-radio-group>
         </n-form-item>
         <n-form-item label="关联服务">
-          <n-select v-model:value="form.service_id" clearable filterable placeholder="可选（支持渐进补全）" :options="services.map((s) => ({ label: s.name, value: s.id }))" />
+          <RemoteAssetSelect v-model:value="form.service_id" clearable filterable placeholder="可选（支持渐进补全）" entity="services" />
         </n-form-item>
         <n-form-item label="入口 IP">
-          <n-select v-model:value="form.entry_ip_id" clearable filterable placeholder="如 Nginx / SLB / VIP" :options="ips.map((i) => ({ label: `${i.ip_address} (${i.ip_type})`, value: i.id }))" />
+          <RemoteAssetSelect v-model:value="form.entry_ip_id" clearable filterable placeholder="如 Nginx / SLB / VIP" entity="ips" />
         </n-form-item>
         <n-form-item label="归属分组">
           <n-select v-model:value="form.group_id" clearable :options="options.groups.map((g) => ({ label: g.name, value: g.id }))" />

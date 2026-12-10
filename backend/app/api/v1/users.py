@@ -420,6 +420,7 @@ async def reset_user_password(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     user.password_hash = hash_password(body.new_password)
+    user.session_version += 1
     user.must_change_password = body.must_change_password
     user.failed_login_attempts = 0
     user.locked_until = None

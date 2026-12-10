@@ -12,7 +12,7 @@ from typing import Any
 from fastapi import HTTPException, status
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,6 +48,7 @@ from app.services.assets import (
     normalize_mac,
     parse_full_url,
     validate_ip_in_subnet,
+    validate_nic_parent,
 )
 from app.services.audit import record_audit
 from app.services.scope import apply_scope_filter, resolve_scope
@@ -264,6 +265,18 @@ def _parse_date(val: Any) -> datetime | None:
         return None
 
 
+def _workbook_bytes(wb: Workbook) -> bytes:
+    """All exported cells are data. Preserve user text without executing Excel formulas."""
+    for sheet in wb:
+        for row in sheet:
+            for cell in row:
+                if cell.data_type == "f":
+                    cell.data_type = "s"
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
 def generate_standard_template_bytes() -> bytes:
     wb = Workbook()
     # Remove default sheet
@@ -287,9 +300,7 @@ def generate_standard_template_bytes() -> bytes:
             cell2.fill = sub_fill
             ws.column_dimensions[cell1.column_letter].width = 20
 
-    buf = io.BytesIO()
-    wb.save(buf)
-    return buf.getvalue()
+    return _workbook_bytes(wb)
 
 
 def generate_error_report_bytes(errors: list[dict[str, Any]]) -> bytes:
@@ -317,9 +328,7 @@ def generate_error_report_bytes(errors: list[dict[str, Any]]) -> bytes:
             ]
         )
 
-    buf = io.BytesIO()
-    wb.save(buf)
-    return buf.getvalue()
+    return _workbook_bytes(wb)
 
 
 def save_and_inspect_upload(filename: str, content: bytes) -> ExcelUploadOut:
@@ -681,21 +690,45 @@ async def run_excel_import(
             db.add(batch_obj)
             await db.flush()
 
-        # Store plain scalar IDs (never ORM instances) so nested savepoint rollbacks never expire cached lookups
-        cluster_id_cache: dict[str, int] = {
-            name: cid
-            for cid, name in (
-                await db.execute(select(Cluster.id, Cluster.name).where(Cluster.deleted_at.is_(None)))
-            ).all()
-        }
-        device_id_cache: dict[str, tuple[int, int | None]] = {
-            host: (did, gid)
-            for did, host, gid in (
-                await db.execute(
-                    select(Device.id, Device.hostname, Device.group_id).where(Device.deleted_at.is_(None))
-                )
-            ).all()
-        }
+        async def _named_id(model: Any, name: str, env: str | None, *, exact: bool = False) -> int | None:
+            if not name:
+                return None
+            stmt = select(model.id).where(model.name == name, model.deleted_at.is_(None))
+            if exact or env:
+                stmt = stmt.where(model.env == (env or None))
+            ids = list((await db.execute(stmt)).scalars())
+            if len(ids) > 1:
+                raise ValueError(f"名称 '{name}' 对应多个环境，请明确填写环境")
+            return ids[0] if ids else None
+
+        async def _cluster(name: str, rec: dict, *, exact: bool = False) -> int | None:
+            return await _named_id(Cluster, name, rec.get("env"), exact=exact)
+
+        async def _service(name: str, rec: dict, *, exact: bool = False) -> int | None:
+            return await _named_id(Service, name, rec.get("env"), exact=exact)
+
+        async def _device(host: str, rec: dict, *, identity: bool = False) -> tuple[int, int | None] | None:
+            if not host:
+                return None
+            stmt = select(Device.id, Device.group_id).where(Device.deleted_at.is_(None))
+            asset_code = rec.get("asset_code") if identity else None
+            serial = rec.get("serial_number") if identity else None
+            if asset_code or serial:
+                terms = []
+                if asset_code:
+                    terms.append(Device.asset_code == asset_code)
+                if serial:
+                    terms.append(Device.serial_number == serial)
+                stmt = stmt.where(or_(*terms))
+            else:
+                stmt = stmt.where(Device.hostname == host)
+                if rec.get("env"):
+                    stmt = stmt.where(Device.env == rec["env"])
+            rows = (await db.execute(stmt)).all()
+            if len(rows) > 1:
+                raise ValueError(f"设备 '{host}' 匹配不唯一，请使用资产编号/SN 或明确环境")
+            return (rows[0][0], rows[0][1]) if rows else None
+
         nic_id_cache: dict[tuple[int, str], int] = {
             (did, nname): nid
             for nid, did, nname in (
@@ -712,13 +745,6 @@ async def run_excel_import(
                 )
             ).all()
         }
-        service_id_cache: dict[str, int] = {
-            sname: sid
-            for sid, sname in (
-                await db.execute(select(Service.id, Service.name).where(Service.deleted_at.is_(None)))
-            ).all()
-        }
-
         def _try_lookup_ip_id(raw_ip_text: str) -> int | None:
             cleaned = raw_ip_text.strip()
             if not cleaned:
@@ -753,7 +779,7 @@ async def run_excel_import(
                 gid = _resolve_group(rec.get("group_code") or "")
                 zid = _resolve_zone(rec.get("network_zone_code") or "")
                 env = rec.get("env") or None
-                existing_id = cluster_id_cache.get(name)
+                existing_id = await _cluster(name, rec, exact=True)
                 if existing_id is not None:
                     existing = await db.get(Cluster, existing_id)
                     assert existing is not None
@@ -796,7 +822,6 @@ async def run_excel_import(
                     )
                     db.add(obj)
                     await db.flush()
-                    cluster_id_cache[name] = obj.id
                     await _audit_if_commit("create", "cluster", obj.id, obj.name, obj.group_id)
                     results.append(ExcelRowResult(sheet=sname, row_num=row_num, entity_type="cluster", natural_key=key, operation="create"))
                 await row_sp.commit()
@@ -814,16 +839,16 @@ async def run_excel_import(
                     raise ValueError("设备主机名不能为空")
                 gid = _resolve_group(rec.get("group_code") or "")
                 cl_str_pre = rec.get("cluster_names") or ""
-                target_cids = [
-                    cluster_id_cache[cname]
-                    for cname in [c.strip() for c in cl_str_pre.replace("，", ",").split(",") if c.strip()]
-                    if cname in cluster_id_cache
-                ]
+                target_cids = []
+                for cname in [c.strip() for c in cl_str_pre.replace("，", ",").split(",") if c.strip()]:
+                    cid = await _cluster(cname, rec)
+                    if cid is not None:
+                        target_cids.append(cid)
                 _check_import_perm(gid, target_cids or None)
                 zid = _resolve_zone(rec.get("network_zone_code") or "")
                 extra_kv = rec.get("_extra_attrs") or {}
 
-                existing_dev_info = device_id_cache.get(hostname)
+                existing_dev_info = await _device(hostname, rec, identity=True)
                 if existing_dev_info is not None:
                     target_dev_id = existing_dev_info[0]
                     existing = await db.get(Device, target_dev_id)
@@ -878,14 +903,13 @@ async def run_excel_import(
                     db.add(target_dev)
                     await db.flush()
                     target_dev_id = target_dev.id
-                    device_id_cache[hostname] = (target_dev_id, gid)
                     await _audit_if_commit("create", "device", target_dev_id, hostname, gid)
                     results.append(ExcelRowResult(sheet=sname, row_num=row_num, entity_type="device", natural_key=key, operation="create"))
 
                 # Link clusters if provided (verify write permission on each target cluster)
                 cl_str = rec.get("cluster_names") or ""
                 for cname in [c.strip() for c in cl_str.replace("，", ",").split(",") if c.strip()]:
-                    cl_id = cluster_id_cache.get(cname)
+                    cl_id = await _cluster(cname, rec)
                     if cl_id is None:
                         raise ValueError(f"引用的集群 '{cname}' 不存在")
                     cl_obj = await db.get(Cluster, cl_id)
@@ -916,7 +940,7 @@ async def run_excel_import(
             try:
                 if not dhost or not nname:
                     raise ValueError("所属设备主机名与网卡名均不能为空")
-                dev_info = device_id_cache.get(dhost)
+                dev_info = await _device(dhost, rec)
                 if dev_info is None:
                     raise ValueError(f"所属设备 '{dhost}' 不存在")
                 dev_id, dev_gid = dev_info
@@ -936,6 +960,7 @@ async def run_excel_import(
                     else:
                         existing = await db.get(NIC, existing_nic_id)
                         assert existing is not None
+                        await validate_nic_parent(db, existing.id, parent_id, dev_id)
                         changed = _apply_field_update(
                             existing,
                             {
@@ -1002,7 +1027,7 @@ async def run_excel_import(
                 dhost = (rec.get("device_hostname") or "").strip()
                 nname = (rec.get("nic_name") or "").strip()
                 if dhost and nname:
-                    dev_info = device_id_cache.get(dhost)
+                    dev_info = await _device(dhost, rec)
                     if dev_info is None:
                         raise ValueError(f"绑定设备 '{dhost}' 不存在")
                     dev_id, dev_gid = dev_info
@@ -1106,10 +1131,11 @@ async def run_excel_import(
                     raise ValueError("服务名称不能为空")
                 gid = _resolve_group(rec.get("group_code") or "")
                 cname_single = (rec.get("cluster_name") or "").strip()
-                target_cids = [cluster_id_cache[cname_single]] if cname_single in cluster_id_cache else None
+                target_cid = await _cluster(cname_single, rec)
+                target_cids = [target_cid] if target_cid is not None else None
                 _check_import_perm(gid, target_cids)
 
-                existing_svc_id = service_id_cache.get(svc_name)
+                existing_svc_id = await _service(svc_name, rec, exact=True)
                 if existing_svc_id is not None:
                     svc_id = existing_svc_id
                     existing = await db.get(Service, existing_svc_id)
@@ -1150,14 +1176,13 @@ async def run_excel_import(
                     db.add(svc_obj)
                     await db.flush()
                     svc_id = svc_obj.id
-                    service_id_cache[svc_name] = svc_id
                     await _audit_if_commit("create", "service", svc_id, svc_name, gid)
                     op_type = "create"
 
                 # Optional endpoint row attached to service
                 ep_port = _parse_int(rec.get("port"))
-                ep_cluster_id = cluster_id_cache.get((rec.get("cluster_name") or "").strip())
-                ep_dev_info = device_id_cache.get((rec.get("device_hostname") or "").strip())
+                ep_cluster_id = await _cluster((rec.get("cluster_name") or "").strip(), rec)
+                ep_dev_info = await _device((rec.get("device_hostname") or "").strip(), rec)
                 ep_device_id = ep_dev_info[0] if ep_dev_info else None
                 ep_ip_str = (rec.get("ip_address") or "").strip()
                 ep_ip_id = _try_lookup_ip_id(ep_ip_str)
@@ -1231,7 +1256,7 @@ async def run_excel_import(
                 parsed = parse_full_url(raw_url)
                 gid = _resolve_group(rec.get("group_code") or "")
                 svc_name = (rec.get("service_name") or "").strip()
-                svc_id = service_id_cache.get(svc_name) if svc_name else None
+                svc_id = await _service(svc_name, rec) if svc_name else None
                 entry_ip_id = _try_lookup_ip_id(rec.get("entry_ip") or "")
 
                 read_scope = await resolve_scope(db, auth, "asset:read")
@@ -1711,6 +1736,4 @@ async def export_assets_workbook(
                 ]
             )
 
-    buf = io.BytesIO()
-    wb.save(buf)
-    return buf.getvalue()
+    return _workbook_bytes(wb)

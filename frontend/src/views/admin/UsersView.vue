@@ -1,15 +1,9 @@
 <script setup lang="ts">
+import RemoteAssetSelect from '@/components/RemoteAssetSelect.vue'
 import { h, onMounted, reactive, ref } from 'vue'
 import { NButton, NPopconfirm, NSpace, NTag, useMessage, type DataTableColumns } from 'naive-ui'
-import {
-  groupApi,
-  roleApi,
-  userApi,
-  type OpsGroupItem,
-  type RoleItem,
-  type UserItem,
-} from '@/api/system'
-import { clusterApi, type ClusterItem } from '@/api/assets'
+import { groupApi, roleApi, userApi, type OpsGroupItem, type RoleItem, type UserItem } from '@/api/system'
+
 import { useAuthStore } from '@/stores/auth'
 import { extractErrorMessage } from '@/api/client'
 
@@ -24,7 +18,6 @@ const keyword = ref('')
 
 const roles = ref<RoleItem[]>([])
 const groups = ref<OpsGroupItem[]>([])
-const clusters = ref<ClusterItem[]>([])
 
 const modalOpen = ref(false)
 const editingUser = ref<UserItem | null>(null)
@@ -47,17 +40,15 @@ const resetPassword = ref('')
 async function loadData() {
   loading.value = true
   try {
-    const [uRes, rRes, gRes, cRes] = await Promise.all([
+    const [uRes, rRes, gRes] = await Promise.all([
       userApi.list({ q: keyword.value || undefined, page: page.value, page_size: 20 }),
       roleApi.list(),
-      groupApi.list(),
-      clusterApi.list({ page: 1, page_size: 200 }).catch(() => ({ data: { items: [] as ClusterItem[] } })),
+      groupApi.list()
     ])
     users.value = uRes.data.items
     total.value = uRes.data.total
     roles.value = rRes.data
     groups.value = gRes.data
-    clusters.value = cRes.data.items
   } catch (err) {
     message.error(extractErrorMessage(err, '加载用户失败'))
   } finally {
@@ -103,7 +94,7 @@ function addAssignmentRow() {
 function addClusterAssignmentRow() {
   const defaultRole = roles.value.find((r) => r.code === 'viewer') || roles.value.find((r) => r.code !== 'super_admin')
   form.cluster_assignments.push({
-    cluster_id: clusters.value[0]?.id ?? null,
+    cluster_id: null,
     role_id: defaultRole?.id ?? null,
   })
 }
@@ -325,11 +316,11 @@ onMounted(loadData)
         <n-form-item label="集群级授权">
           <div class="w-full space-y-2">
             <div v-for="(item, idx) in form.cluster_assignments" :key="`c-${idx}`" class="flex gap-2">
-              <n-select
+              <RemoteAssetSelect
                 v-model:value="item.cluster_id"
                 filterable
                 placeholder="选择目标集群"
-                :options="clusters.map((c) => ({ label: c.name, value: c.id }))"
+                entity="clusters"
               />
               <n-select
                 v-model:value="item.role_id"

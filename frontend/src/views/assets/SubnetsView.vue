@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import RemoteAssetSelect from '@/components/RemoteAssetSelect.vue'
 import { h, onMounted, reactive, ref } from 'vue'
 import { NButton, NPopconfirm, NProgress, NSpace, NTag, useMessage, type DataTableColumns } from 'naive-ui'
-import { clusterApi, ipApi, nicApi, subnetApi, type ClusterItem, type NicItem, type SubnetItem } from '@/api/assets'
+import { ipApi, subnetApi, type SubnetItem } from '@/api/assets'
 import { extractErrorMessage } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import { useOptionsStore } from '@/stores/options'
@@ -38,8 +39,6 @@ const matrixRefreshKey = ref(0)
 
 // Quick allocate from IP matrix cell
 const allocModalOpen = ref(false)
-const nics = ref<NicItem[]>([])
-const clusters = ref<ClusterItem[]>([])
 const allocForm = reactive({
   ip_address: '',
   ip_type: 'host' as 'host' | 'vip' | 'reserved' | 'floating' | 'gateway',
@@ -164,17 +163,7 @@ async function handleAllocateFromCell(ip: string) {
   allocForm.status = 'allocated'
   allocForm.usage = ''
   allocModalOpen.value = true
-  try {
-    const [nRes, cRes] = await Promise.all([
-      nicApi.list({ page: 1, page_size: 200 }),
-      clusterApi.list({ page: 1, page_size: 200 }),
-    ])
-    nics.value = nRes.data.items
-    clusters.value = cRes.data.items
-  } catch {
-    nics.value = []
-    clusters.value = []
-  }
+
 }
 
 async function submitQuickAlloc() {
@@ -366,21 +355,21 @@ onMounted(loadData)
           />
         </n-form-item>
         <n-form-item label="绑定网卡">
-          <n-select
+          <RemoteAssetSelect
             v-model:value="allocForm.nic_id"
             filterable
             clearable
             placeholder="可选（VIP/预留可留空）"
-            :options="nics.map((n) => ({ label: `${n.device_hostname}:${n.name}`, value: n.id }))"
+            entity="nics"
           />
         </n-form-item>
         <n-form-item v-if="!allocForm.nic_id || allocForm.ip_type === 'vip'" label="归属集群">
-          <n-select
+          <RemoteAssetSelect
             v-model:value="allocForm.cluster_id"
             filterable
             clearable
             placeholder="未绑网卡或录入 VIP 时可绑定到目标集群"
-            :options="clusters.map((c) => ({ label: c.name, value: c.id }))"
+            entity="clusters"
           />
         </n-form-item>
         <n-form-item label="状态">

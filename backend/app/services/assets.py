@@ -12,7 +12,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.permissions import AuthContext
-from app.models.assets import IPAddress, Subnet
+from app.models.assets import NIC, IPAddress, Subnet
 from app.models.system import EntityTag, NetworkZone, OpsGroup, Tag
 
 MAC_RE = re.compile(r"^([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$")
@@ -57,21 +57,23 @@ def parse_full_url(full_url: str) -> dict[str, Any]:
     raw = full_url.strip()
     if "://" not in raw:
         raw = f"https://{raw}"
-    parsed = urlsplit(raw)
-    if not parsed.hostname:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"无法从 URL 解析域名/主机名: {full_url}",
-        )
+    try:
+        parsed = urlsplit(raw)
+        if not parsed.hostname:
+            raise ValueError("缺少域名/主机名")
+        port = parsed.port
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"无效的 URL: {full_url}") from exc
     protocol = (parsed.scheme or "https").lower()
     return {
         "full_url": raw,
         "protocol": protocol,
         "domain": parsed.hostname.lower(),
-        "port": parsed.port,
+        "port": port,
         "path": parsed.path or "/",
         "is_https": protocol in {"https", "wss"},
     }
+
 
 
 def subnet_capacity(cidr_str: str) -> int:
@@ -285,3 +287,15 @@ async def get_zone_subnet_ip_map(db: AsyncSession, subnet: Subnet) -> dict[str, 
         if addr.version == net.version and addr in net:
             result[ip_text] = row
     return result
+
+
+async def validate_nic_parent(db: AsyncSession, nic_id: int, parent_id: int | None, device_id: int) -> None:
+    seen = {nic_id}
+    while parent_id is not None:
+        if parent_id in seen:
+            raise HTTPException(status_code=400, detail="父网卡关系不能形成环")
+        seen.add(parent_id)
+        parent = await db.get(NIC, parent_id)
+        if parent is None or parent.deleted_at is not None or parent.device_id != device_id:
+            raise HTTPException(status_code=400, detail="父网卡必须属于同一台设备且存在")
+        parent_id = parent.parent_nic_id

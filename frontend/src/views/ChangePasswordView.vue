@@ -29,7 +29,7 @@ async function handleSubmit() {
   loading.value = true
   try {
     await authApi.changePassword(form.old_password, form.new_password)
-    await auth.fetchMe()
+    await auth.login(auth.user!.username, form.new_password)
     message.success('密码修改成功')
     router.push('/dashboard')
   } catch (err) {

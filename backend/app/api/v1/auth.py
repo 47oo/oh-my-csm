@@ -68,8 +68,8 @@ async def login(
         )
 
     settings = get_settings()
-    access_token, _, _ = create_access_token(result.user.id, result.user.username)
-    refresh_token, _, _ = create_refresh_token(result.user.id, result.user.username)
+    access_token, _, _ = create_access_token(result.user.id, result.user.username, session_version=result.user.session_version)
+    refresh_token, _, _ = create_refresh_token(result.user.id, result.user.username, session_version=result.user.session_version)
 
     await record_audit(
         db,
@@ -138,9 +138,12 @@ async def refresh_tokens(
             detail="用户不存在或已禁用",
         )
 
+    if payload.get("session_version", 0) != user.session_version:
+        raise HTTPException(status_code=401, detail="密码已变更，请重新登录")
+
     settings = get_settings()
-    access_token, _, _ = create_access_token(user.id, user.username)
-    new_refresh, _, _ = create_refresh_token(user.id, user.username)
+    access_token, _, _ = create_access_token(user.id, user.username, session_version=user.session_version)
+    new_refresh, _, _ = create_refresh_token(user.id, user.username, session_version=user.session_version)
     return TokenResponse(
         access_token=access_token,
         refresh_token=new_refresh,
@@ -227,6 +230,7 @@ async def change_password(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     user.password_hash = hash_password(body.new_password)
+    user.session_version += 1
     user.must_change_password = False
     await db.flush()
 

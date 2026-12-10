@@ -1,15 +1,8 @@
 <script setup lang="ts">
+import RemoteAssetSelect from '@/components/RemoteAssetSelect.vue'
 import { h, onMounted, reactive, ref } from 'vue'
 import { NButton, NPopconfirm, NSpace, NTag, useMessage, type DataTableColumns } from 'naive-ui'
-import {
-  groupApi,
-  roleApi,
-  userApi,
-  type GroupMemberItem,
-  type OpsGroupItem,
-  type RoleItem,
-  type UserItem,
-} from '@/api/system'
+import { groupApi, roleApi, type GroupMemberItem, type OpsGroupItem, type RoleItem } from '@/api/system'
 import { useAuthStore } from '@/stores/auth'
 import { extractErrorMessage } from '@/api/client'
 
@@ -27,7 +20,6 @@ const form = reactive({ name: '', code: '', description: '' })
 const memberDrawerOpen = ref(false)
 const activeGroup = ref<OpsGroupItem | null>(null)
 const members = ref<GroupMemberItem[]>([])
-const allUsers = ref<UserItem[]>([])
 const allRoles = ref<RoleItem[]>([])
 const newMember = reactive<{ user_id: number | null; role_id: number | null }>({
   user_id: null,
@@ -97,10 +89,6 @@ async function openMembers(group: OpsGroupItem) {
     const [mRes, rRes] = await Promise.all([groupApi.listMembers(group.id), roleApi.list()])
     members.value = mRes.data
     allRoles.value = rRes.data.filter((r) => auth.isSuperAdmin || r.code !== 'super_admin')
-    if (auth.canManageGroup(group.id)) {
-      const uRes = await userApi.list({ page: 1, page_size: 200 })
-      allUsers.value = uRes.data.items
-    }
   } catch (err) {
     message.error(extractErrorMessage(err, '加载成员失败'))
   }
@@ -206,11 +194,11 @@ onMounted(loadGroups)
     <n-drawer v-model:show="memberDrawerOpen" width="540">
       <n-drawer-content :title="`分组成员管理 · ${activeGroup?.name || ''}`">
         <div v-if="activeGroup && auth.canManageGroup(activeGroup.id)" class="flex gap-2 mb-4">
-          <n-select
+          <RemoteAssetSelect
             v-model:value="newMember.user_id"
             filterable
             placeholder="选择用户"
-            :options="allUsers.map((u) => ({ label: `${u.display_name} (${u.username})`, value: u.id }))"
+            entity="users"
           />
           <n-select
             v-model:value="newMember.role_id"
