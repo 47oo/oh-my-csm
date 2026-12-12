@@ -16,6 +16,12 @@ export interface CredentialItem {
   updated_at: string
 }
 
+export interface SearchCluster {
+  id: number
+  name: string
+  env: string | null
+}
+
 export interface SearchHit {
   entity_type: AssetEntityType
   id: number
@@ -24,6 +30,8 @@ export interface SearchHit {
   badge: string | null
   status: string | null
   group_name: string | null
+  clusters: SearchCluster[]
+  cluster_names: string[]
 }
 
 export interface SearchGroup {

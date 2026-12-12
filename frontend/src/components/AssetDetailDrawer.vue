@@ -6,6 +6,7 @@ import {
   deviceApi,
   ipApi,
   nicApi,
+  resolveRelatedCardCopyText,
   serviceApi,
   urlApi,
   type AssetEntityType,
@@ -15,6 +16,7 @@ import { credentialApi, type CredentialItem } from '@/api/m3'
 import { extractErrorMessage } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import type { AuditLogItem } from '@/api/system'
+import { useClipboard } from '@/utils/clipboard'
 
 const props = defineProps<{
   show: boolean
@@ -28,6 +30,8 @@ const emit = defineEmits<{
 
 const auth = useAuthStore()
 const message = useMessage()
+const { copy } = useClipboard()
+const secretClipboard = useClipboard()
 const loading = ref(false)
 const detail = ref<Record<string, any> | null>(null)
 const historyStack = ref<Array<{ type: AssetEntityType; id: number }>>([])
@@ -37,8 +41,16 @@ const currentTarget = ref<{ type: AssetEntityType; id: number } | null>(null)
 const credentials = ref<CredentialItem[]>([])
 const credModalOpen = ref(false)
 const credForm = reactive({ purpose: '', username: '', secret: '', notes: '' })
-const revealedMap = ref<Record<number, { secret: string; secondsLeft: number }>>({})
-let maskTimer: ReturnType<typeof setInterval> | null = null
+interface RevealedCredential {
+  secret: string
+  expiresAt: number
+  secondsLeft: number
+}
+
+let revealGeneration = 0
+const revealedMap = ref<Record<number, RevealedCredential>>({})
+const secretDialogCredId = ref<number | null>(null)
+let maskTimer: ReturnType<typeof setTimeout> | null = null
 
 const CREDENTIAL_SUPPORTED: Set<AssetEntityType> = new Set(['cluster', 'device', 'nic', 'service', 'url'])
 
@@ -52,28 +64,38 @@ const typeLabels: Record<AssetEntityType, string> = {
   url: 'URL 入口',
 }
 
-function startMaskTick() {
-  if (maskTimer) return
-  maskTimer = setInterval(() => {
-    const next: Record<number, { secret: string; secondsLeft: number }> = {}
-    let anyActive = false
-    for (const [k, v] of Object.entries(revealedMap.value)) {
-      if (v.secondsLeft > 1) {
-        next[Number(k)] = { secret: v.secret, secondsLeft: v.secondsLeft - 1 }
-        anyActive = true
-      }
-    }
-    revealedMap.value = next
-    if (!anyActive && maskTimer) {
-      clearInterval(maskTimer)
-      maskTimer = null
-    }
-  }, 1000)
+function closeSecretDialog() {
+  secretDialogCredId.value = null
+  secretClipboard.closeFallback()
 }
 
-onUnmounted(() => {
-  if (maskTimer) clearInterval(maskTimer)
-})
+function clearRevealedCredentials() {
+  revealGeneration++
+  revealedMap.value = {}
+  closeSecretDialog()
+  if (maskTimer) clearTimeout(maskTimer)
+  maskTimer = null
+}
+
+function startMaskTick() {
+  if (maskTimer) clearTimeout(maskTimer)
+  maskTimer = null
+  let delay = Infinity
+  const now = Date.now()
+  for (const [key, entry] of Object.entries(revealedMap.value)) {
+    const remaining = entry.expiresAt - now
+    if (remaining <= 0) {
+      delete revealedMap.value[Number(key)]
+      if (secretDialogCredId.value === Number(key)) closeSecretDialog()
+    } else {
+      entry.secondsLeft = Math.ceil(remaining / 1000)
+      delay = Math.min(delay, remaining - (entry.secondsLeft - 1) * 1000)
+    }
+  }
+  if (Number.isFinite(delay)) maskTimer = setTimeout(startMaskTick, delay)
+}
+
+onUnmounted(clearRevealedCredentials)
 
 const supportsCredentials = computed(() =>
   currentTarget.value ? CREDENTIAL_SUPPORTED.has(currentTarget.value.type) : false,
@@ -114,7 +136,7 @@ async function fetchCredentials(type: AssetEntityType, id: number) {
 async function fetchDetail(type: AssetEntityType, id: number) {
   loading.value = true
   detail.value = null
-  revealedMap.value = {}
+  clearRevealedCredentials()
   try {
     if (type === 'cluster') detail.value = (await clusterApi.detail(id)).data
     else if (type === 'device') detail.value = (await deviceApi.detail(id)).data
@@ -138,7 +160,7 @@ watch(
       currentTarget.value = { type, id }
       fetchDetail(type, id)
     } else if (!show) {
-      revealedMap.value = {}
+      clearRevealedCredentials()
     }
   },
   { immediate: true },
@@ -170,10 +192,12 @@ async function handleCreateCred() {
 
 async function handleRevealCred(id: number) {
   try {
+    const request = revealGeneration
     const res = await credentialApi.reveal(id)
+    if (request !== revealGeneration) return
     revealedMap.value = {
       ...revealedMap.value,
-      [id]: { secret: res.data.secret, secondsLeft: 15 },
+      [id]: { secret: res.data.secret, secondsLeft: 15, expiresAt: Date.now() + 15_000 },
     }
     startMaskTick()
     message.info('已记录明文查看审计日志，15 秒后自动隐藏')
@@ -186,6 +210,10 @@ async function handleDeleteCred(id: number) {
   if (!currentTarget.value) return
   try {
     await credentialApi.remove(id)
+    if (secretDialogCredId.value === id) closeSecretDialog()
+    const next = { ...revealedMap.value }
+    delete next[id]
+    revealedMap.value = next
     message.success('凭据已移入回收站')
     await fetchCredentials(currentTarget.value.type, currentTarget.value.id)
   } catch (err) {
@@ -217,10 +245,14 @@ function goBack() {
   }
 }
 
-async function copyText(text: string | null | undefined) {
-  if (!text) return
-  await navigator.clipboard.writeText(text)
-  message.success('已复制到剪贴板')
+async function copyCredentialSecret(credId: number) {
+  const entry = revealedMap.value[credId]
+  if (!entry) return
+  secretDialogCredId.value = credId
+  await secretClipboard.copy(entry.secret, {
+    fallbackTitle: '请手动复制凭据明文',
+    expiresAt: entry.expiresAt,
+  })
 }
 
 const drawerTitle = computed(() => {
@@ -302,17 +334,17 @@ const audits = computed<AuditLogItem[]>(() => detail.value?.recent_audits || [])
               <div v-if="detail.full_url" class="flex items-center gap-2">
                 <span class="text-gray-500">URL:</span>
                 <code class="text-blue-600 break-all">{{ detail.full_url }}</code>
-                <n-button size="tiny" quaternary @click="copyText(detail.full_url)">复制</n-button>
+                <n-button size="tiny" quaternary @click="copy(detail.full_url)">复制</n-button>
               </div>
               <div v-if="detail.ip_address" class="flex items-center gap-2">
                 <span class="text-gray-500">IP:</span>
                 <code class="font-semibold">{{ detail.ip_address }}</code>
-                <n-button size="tiny" quaternary @click="copyText(detail.ip_address)">复制</n-button>
+                <n-button size="tiny" quaternary @click="copy(detail.ip_address)">复制</n-button>
               </div>
               <div v-if="detail.mac_address" class="flex items-center gap-2">
                 <span class="text-gray-500">MAC:</span>
                 <code>{{ detail.mac_address }}</code>
-                <n-button size="tiny" quaternary @click="copyText(detail.mac_address)">复制</n-button>
+                <n-button size="tiny" quaternary @click="copy(detail.mac_address)">复制</n-button>
               </div>
               <div v-if="detail.description" class="text-gray-600 text-xs">{{ detail.description }}</div>
             </div>
@@ -386,7 +418,7 @@ const audits = computed<AuditLogItem[]>(() => detail.value?.recent_audits || [])
                   </div>
                   <div class="text-xs text-gray-500 mt-1 flex items-center justify-between">
                     <span class="truncate">{{ card.subtitle || (card.is_cross_group_summary ? '受权限隔离隐藏详情' : '—') }}</span>
-                    <n-button size="tiny" quaternary @click.stop="copyText(card.title)">复制</n-button>
+                    <n-button size="tiny" quaternary @click.stop="copy(resolveRelatedCardCopyText(card))">复制</n-button>
                   </div>
                 </div>
               </div>
@@ -438,7 +470,7 @@ const audits = computed<AuditLogItem[]>(() => detail.value?.recent_audits || [])
 
                 <div class="text-xs text-gray-600 flex items-center gap-2">
                   <span>账号: <code>{{ c.username || '—' }}</code></span>
-                  <n-button v-if="c.username" size="tiny" quaternary @click="copyText(c.username)">复制</n-button>
+                  <n-button v-if="c.username" size="tiny" quaternary @click="copy(c.username)">复制</n-button>
                 </div>
 
                 <div class="text-xs flex items-center justify-between bg-slate-50 px-2.5 py-1.5 rounded">
@@ -446,7 +478,7 @@ const audits = computed<AuditLogItem[]>(() => detail.value?.recent_audits || [])
                     <code class="text-rose-600 break-all">{{ revealedMap[c.id].secret }}</code>
                     <div class="flex items-center gap-2 shrink-0 ml-2">
                       <span class="text-amber-600">{{ revealedMap[c.id].secondsLeft }}s 后隐藏</span>
-                      <n-button size="tiny" type="primary" quaternary @click="copyText(revealedMap[c.id].secret)">复制</n-button>
+                      <n-button size="tiny" type="primary" quaternary @click="copyCredentialSecret(c.id)">复制</n-button>
                     </div>
                   </template>
                   <template v-else>

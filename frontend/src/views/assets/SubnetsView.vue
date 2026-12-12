@@ -8,10 +8,12 @@ import { useAuthStore } from '@/stores/auth'
 import { useOptionsStore } from '@/stores/options'
 import SubnetIpMatrix from '@/components/SubnetIpMatrix.vue'
 import AssetDetailDrawer from '@/components/AssetDetailDrawer.vue'
+import { useClipboard } from '@/utils/clipboard'
 
 const auth = useAuthStore()
 const options = useOptionsStore()
 const message = useMessage()
+const { copy } = useClipboard()
 
 const loading = ref(false)
 const items = ref<SubnetItem[]>([])
@@ -190,17 +192,22 @@ async function submitQuickAlloc() {
 }
 
 async function copyNextFreeIp(row: SubnetItem) {
+  let nextFreeIp: string | null = null
   try {
     const res = await subnetApi.nextFreeIp(row.id)
-    if (!res.data.next_free_ip) {
-      message.warning('该网段已无空闲 IP')
-      return
-    }
-    await navigator.clipboard.writeText(res.data.next_free_ip)
-    message.success(`下一个空闲 IP: ${res.data.next_free_ip}（已复制）`)
+    nextFreeIp = res.data.next_free_ip
   } catch (err) {
     message.error(extractErrorMessage(err, '查询空闲 IP 失败'))
+    return
   }
+  if (!nextFreeIp) {
+    message.warning('该网段已无空闲 IP')
+    return
+  }
+  await copy(nextFreeIp, {
+    successMessage: `下一个空闲 IP: ${nextFreeIp}（已复制）`,
+    fallbackTitle: `下一个空闲 IP (${row.cidr})`,
+  })
 }
 
 const columns: DataTableColumns<SubnetItem> = [

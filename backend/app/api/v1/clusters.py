@@ -35,6 +35,7 @@ from app.schemas.assets import (
 from app.schemas.common import MessageResponse, PageResponse
 from app.schemas.system import AuditLogOut
 from app.services.assets import (
+    ensure_cluster_hostname_unique,
     format_ip_str,
     load_entity_tags,
     load_group_names,
@@ -529,7 +530,7 @@ async def attach_device_to_cluster(
 
     device = (
         await db.execute(
-            select(Device).where(Device.id == body.device_id, Device.deleted_at.is_(None))
+            select(Device).where(Device.id == body.device_id, Device.deleted_at.is_(None)).with_for_update()
         )
     ).scalar_one_or_none()
     if device is None:
@@ -547,6 +548,9 @@ async def attach_device_to_cluster(
     if existing is not None:
         existing.node_role = body.node_role
     else:
+        await ensure_cluster_hostname_unique(
+            db, device.hostname, [cluster.id], exclude_device_id=device.id
+        )
         db.add(
             ClusterDevice(
                 cluster_id=cluster.id,

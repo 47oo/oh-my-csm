@@ -20,6 +20,7 @@ from app.models.assets import (
 from app.schemas.m3 import GlobalSearchOut, SearchGroup, SearchHit
 from app.services.assets import format_ip_str, load_group_names
 from app.services.scope import apply_scope_filter, resolve_scope
+from app.services.search_clusters import attach_cluster_names
 
 router = APIRouter(prefix="/search", tags=["全局秒搜"])
 
@@ -321,5 +322,6 @@ async def global_search(
             )
         )
 
+    await attach_cluster_names(db, groups, scope)
     total = sum(len(g.items) for g in groups)
     return GlobalSearchOut(query=keyword, total=total, groups=groups)

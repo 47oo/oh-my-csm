@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useMessage } from 'naive-ui'
-import { searchApi, type GlobalSearchResponse, type SearchHit } from '@/api/m3'
+import { searchApi, type GlobalSearchResponse, type SearchCluster, type SearchHit } from '@/api/m3'
 import type { AssetEntityType } from '@/api/assets'
 import { extractErrorMessage } from '@/api/client'
 import AssetDetailDrawer from '@/components/AssetDetailDrawer.vue'
@@ -55,6 +55,27 @@ watch(keyword, (val) => {
   }, 220)
 })
 
+// Check the entire result set so two rows with one cluster each are distinguishable.
+const ambiguousNames = computed(() => {
+  const ids = new Map<string, number>()
+  const names = new Set<string>()
+  for (const group of result.value?.groups ?? []) {
+    for (const hit of group.items) {
+      for (const cluster of hit.clusters ?? []) {
+        if (ids.has(cluster.name) && ids.get(cluster.name) !== cluster.id) names.add(cluster.name)
+        ids.set(cluster.name, cluster.id)
+      }
+    }
+  }
+  return names
+})
+
+function clusterLabel(cluster: SearchCluster) {
+  return ambiguousNames.value.has(cluster.name)
+    ? `${cluster.name}（${cluster.env || '未设置环境'}）`
+    : cluster.name
+}
+
 function openHit(hit: SearchHit) {
   emit('update:show', false)
   if (hit.entity_type === 'subnet') {
@@ -96,7 +117,25 @@ function openHit(hit: SearchHit) {
               @click="openHit(hit)"
             >
               <div class="min-w-0">
-                <div class="font-medium text-sm text-gray-800 truncate">{{ hit.title }}</div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="font-medium text-sm text-gray-800 truncate" :title="hit.title">{{ hit.title }}</span>
+                  <n-tooltip v-if="hit.clusters?.length" placement="top">
+                    <template #trigger>
+                      <span class="inline-flex items-center gap-1 min-w-0 max-w-full">
+                        <span class="text-xs text-gray-500 shrink-0">{{ hit.entity_type === 'subnet' ? '关联集群' : '集群' }}</span>
+                        <span
+                          v-for="cluster in hit.clusters.slice(0, 2)"
+                          :key="cluster.id"
+                          class="truncate max-w-32 rounded bg-teal-50 text-teal-800 text-xs px-1.5 py-0.5"
+                        >{{ clusterLabel(cluster) }}</span>
+                        <span v-if="hit.clusters.length > 2" class="text-xs text-teal-800 shrink-0">
+                          +{{ hit.clusters.length - 2 }}
+                        </span>
+                      </span>
+                    </template>
+                    <div class="max-w-72 break-all">{{ hit.clusters.map(clusterLabel).join('、') }}</div>
+                  </n-tooltip>
+                </div>
                 <div class="text-xs text-gray-500 truncate">{{ hit.subtitle || '—' }}</div>
               </div>
               <div class="flex items-center gap-1.5 shrink-0 ml-3">

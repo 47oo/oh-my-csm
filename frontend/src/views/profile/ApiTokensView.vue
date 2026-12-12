@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { h, onMounted, reactive, ref } from 'vue'
+import { h, onMounted, reactive, ref, watch } from 'vue'
 import { NButton, NPopconfirm, NTag, useMessage, type DataTableColumns } from 'naive-ui'
 import { authApi, type ApiTokenItem } from '@/api/system'
 import { extractErrorMessage } from '@/api/client'
+import { useClipboard } from '@/utils/clipboard'
 
 const message = useMessage()
+const { copy, closeFallback } = useClipboard()
 const loading = ref(false)
 const tokens = ref<ApiTokenItem[]>([])
 
@@ -16,6 +18,9 @@ const form = reactive<{ name: string; scope: 'read_only' | 'inherit'; expires_in
 })
 
 const createdSecret = ref<string | null>(null)
+watch(createdSecret, (val) => {
+  if (!val) closeFallback()
+})
 
 async function loadData() {
   loading.value = true
@@ -50,8 +55,10 @@ async function handleCreate() {
 
 async function copySecret() {
   if (!createdSecret.value) return
-  await navigator.clipboard.writeText(createdSecret.value)
-  message.success('已复制到剪贴板')
+  await copy(createdSecret.value, {
+    successMessage: '已复制到剪贴板',
+    fallbackTitle: '请手动复制 API Token',
+  })
 }
 
 async function handleRevoke(id: number) {

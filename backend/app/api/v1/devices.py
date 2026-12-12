@@ -31,11 +31,13 @@ from app.schemas.assets import (
 from app.schemas.common import MessageResponse, PageResponse
 from app.schemas.system import AuditLogOut
 from app.services.assets import (
+    ensure_cluster_hostname_unique,
     format_ip_str,
     get_default_zone_id,
     load_entity_tags,
     load_group_names,
     load_zone_names,
+    require_device_group_change,
     sync_entity_tags,
 )
 from app.services.audit import record_audit
@@ -185,7 +187,7 @@ async def _check_device_uniqueness_and_warnings(
         hq = hq.where(Device.id != exclude_id)
     dup_count = int((await db.execute(hq)).scalar_one())
     if dup_count > 0:
-        warnings.append(f"存在 {dup_count} 台同名主机 '{hostname}'（允许跨环境重名，请注意区分）")
+        warnings.append(f"存在 {dup_count} 台同名主机 '{hostname}'（允许不同集群重名，同一集群内主机名唯一）")
     return warnings
 
 
@@ -291,6 +293,7 @@ async def create_device(
         asset_code=asset_code,
         serial_number=serial_number,
     )
+    await ensure_cluster_hostname_unique(db, hostname, unique_cids)
 
     zone_id = body.network_zone_id or await get_default_zone_id(db)
     device = Device(
@@ -519,14 +522,13 @@ async def update_device(
     db: AsyncSession = Depends(get_db),
 ) -> DeviceOut:
     device = (
-        await db.execute(select(Device).where(Device.id == device_id, Device.deleted_at.is_(None)))
+        await db.execute(select(Device).where(Device.id == device_id, Device.deleted_at.is_(None)).with_for_update())
     ).scalar_one_or_none()
     if device is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="设备不存在")
     await require_entity_permission(db, auth, "device", device.id, device.group_id, "asset:write")
-    if body.group_id is not None and body.group_id != device.group_id:
-        auth.require_group_permission("asset:write", device.group_id)
-        auth.require_group_permission("asset:write", body.group_id)
+    if body.group_id is not None:
+        require_device_group_change(auth, device.group_id, body.group_id)
 
     before = {
         "hostname": device.hostname,
@@ -554,6 +556,49 @@ async def update_device(
         serial_number=new_sn,
         exclude_id=device.id,
     )
+    current_cids = set(
+        (
+            await db.execute(
+                select(ClusterDevice.cluster_id).where(ClusterDevice.device_id == device.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    new_cids = set(body.cluster_ids) if body.cluster_ids is not None else current_cids
+    added_cids = new_cids - current_cids
+    removed_cids = current_cids - new_cids
+    changed_cids = added_cids | removed_cids
+    if changed_cids:
+        write_scope = await resolve_scope(db, auth, "asset:write")
+        cl_rows = {
+            cl.id: cl
+            for cl in (
+                await db.execute(
+                    select(Cluster).where(
+                        Cluster.id.in_(changed_cids), Cluster.deleted_at.is_(None)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        }
+        if any(cid not in cl_rows for cid in added_cids):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="包含不存在的集群")
+        for cid in changed_cids:
+            cl = cl_rows.get(cid)
+            await require_entity_permission(
+                db,
+                auth,
+                "cluster",
+                cid,
+                cl.group_id if cl else None,
+                "asset:write",
+                scope=write_scope,
+            )
+    await ensure_cluster_hostname_unique(
+        db, new_hostname, new_cids, exclude_device_id=device.id
+    )
 
     device.hostname = new_hostname
     device.asset_code = new_asset_code
@@ -577,57 +622,17 @@ async def update_device(
     device.updated_by = auth.user.id
     await db.flush()
 
-    if body.cluster_ids is not None:
-        new_cids = set(body.cluster_ids)
-        current_cids = set(
-            (
-                await db.execute(
-                    select(ClusterDevice.cluster_id).where(ClusterDevice.device_id == device.id)
-                )
+    if removed_cids:
+        await db.execute(
+            delete(ClusterDevice).where(
+                ClusterDevice.device_id == device.id,
+                ClusterDevice.cluster_id.in_(removed_cids),
             )
-            .scalars()
-            .all()
         )
-        changed_cids = new_cids ^ current_cids
-        if changed_cids:
-            write_scope = await resolve_scope(db, auth, "asset:write")
-            cl_rows = {
-                cl.id: cl
-                for cl in (
-                    await db.execute(
-                        select(Cluster).where(
-                            Cluster.id.in_(changed_cids), Cluster.deleted_at.is_(None)
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            }
-            added_cids = new_cids - current_cids
-            removed_cids = current_cids - new_cids
-            if any(cid not in cl_rows for cid in added_cids):
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="包含不存在的集群")
-            for cid in changed_cids:
-                cl = cl_rows.get(cid)
-                await require_entity_permission(
-                    db,
-                    auth,
-                    "cluster",
-                    cid,
-                    cl.group_id if cl else None,
-                    "asset:write",
-                    scope=write_scope,
-                )
-            if removed_cids:
-                await db.execute(
-                    delete(ClusterDevice).where(
-                        ClusterDevice.device_id == device.id,
-                        ClusterDevice.cluster_id.in_(removed_cids),
-                    )
-                )
-            for cid in sorted(added_cids):
-                db.add(ClusterDevice(cluster_id=cid, device_id=device.id))
-            await db.flush()
+    for cid in sorted(added_cids):
+        db.add(ClusterDevice(cluster_id=cid, device_id=device.id))
+    if changed_cids:
+        await db.flush()
 
     await sync_entity_tags(db, "device", device.id, body.tag_ids)
 

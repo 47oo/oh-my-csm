@@ -21,6 +21,15 @@ export interface RelatedEntityCard {
   is_cross_group_summary: boolean
 }
 
+export function resolveRelatedCardCopyText(
+  card: Pick<RelatedEntityCard, 'entity_type' | 'title' | 'subtitle' | 'is_cross_group_summary'>,
+): string {
+  if (card.entity_type === 'url' && !card.is_cross_group_summary && card.subtitle) {
+    return card.subtitle
+  }
+  return card.title
+}
+
 export interface SubnetItem {
   id: number
   network_zone_id: number

@@ -7,9 +7,11 @@ import { extractErrorMessage } from '@/api/client'
 import { useOptionsStore } from '@/stores/options'
 import AssetDetailDrawer from '@/components/AssetDetailDrawer.vue'
 import BatchActionBar from '@/components/BatchActionBar.vue'
+import { useClipboard } from '@/utils/clipboard'
 
 const options = useOptionsStore()
 const message = useMessage()
+const { copy } = useClipboard()
 
 const loading = ref(false)
 const items = ref<UrlItem[]>([])
@@ -155,11 +157,6 @@ async function handleDelete(id: number) {
   }
 }
 
-async function copyUrl(url: string) {
-  await navigator.clipboard.writeText(url)
-  message.success('已复制 URL')
-}
-
 function sslBadge(expiresAt: string | null) {
   if (!expiresAt) return '—'
   const days = Math.ceil((new Date(expiresAt).getTime() - Date.now()) / 86400000)
@@ -187,7 +184,15 @@ const columns: DataTableColumns<UrlItem> = [
     render: (r) =>
       h(NSpace, { size: 'small', align: 'center', wrap: false }, () => [
         h('span', { class: 'font-mono text-xs text-blue-600' }, r.full_url),
-        h(NButton, { size: 'tiny', quaternary: true, onClick: () => copyUrl(r.full_url) }, { default: () => '复制' }),
+        h(
+          NButton,
+          {
+            size: 'tiny',
+            quaternary: true,
+            onClick: () => copy(r.full_url, { successMessage: '已复制 URL', fallbackTitle: '请手动复制 URL' }),
+          },
+          { default: () => '复制' },
+        ),
       ]),
   },
   { title: '域名', key: 'domain', width: 170, ellipsis: { tooltip: true } },

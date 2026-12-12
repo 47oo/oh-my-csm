@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+from collections.abc import Iterable
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -12,7 +13,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.permissions import AuthContext
-from app.models.assets import NIC, IPAddress, Subnet
+from app.models.assets import NIC, Cluster, ClusterDevice, Device, IPAddress, Subnet
 from app.models.system import EntityTag, NetworkZone, OpsGroup, Tag
 
 MAC_RE = re.compile(r"^([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$")
@@ -299,3 +300,60 @@ async def validate_nic_parent(db: AsyncSession, nic_id: int, parent_id: int | No
         if parent is None or parent.deleted_at is not None or parent.device_id != device_id:
             raise HTTPException(status_code=400, detail="父网卡必须属于同一台设备且存在")
         parent_id = parent.parent_nic_id
+
+
+def require_device_group_change(
+    auth: AuthContext, current_group: int | None, target_group: int | None
+) -> None:
+    if current_group != target_group:
+        auth.require_group_permission("asset:write", current_group)
+        auth.require_group_permission("asset:write", target_group)
+
+
+async def has_cluster_hostname_conflict(
+    db: AsyncSession,
+    hostname: str,
+    cluster_ids: Iterable[int],
+    *,
+    exclude_device_id: int | None = None,
+) -> bool:
+    """Serialize membership changes before checking the active hostname in each cluster."""
+    cids = sorted({int(c) for c in cluster_ids if c is not None})
+    cleaned_host = hostname.strip()
+    if not cleaned_host or not cids:
+        return False
+    # Lock in a consistent order. A separate SELECT sees the winning transaction's
+    # committed membership after waiting for its lock under PostgreSQL READ COMMITTED.
+    await db.execute(
+        select(Cluster.id).where(Cluster.id.in_(cids)).order_by(Cluster.id).with_for_update()
+    )
+    stmt = (
+        select(Cluster.id)
+        .join(ClusterDevice, ClusterDevice.cluster_id == Cluster.id)
+        .join(Device, Device.id == ClusterDevice.device_id)
+        .where(
+            ClusterDevice.cluster_id.in_(cids),
+            Cluster.deleted_at.is_(None),
+            Device.deleted_at.is_(None),
+            Device.hostname == cleaned_host,
+        )
+    )
+    if exclude_device_id is not None:
+        stmt = stmt.where(Device.id != exclude_device_id)
+    return (await db.execute(stmt.limit(1))).scalar_one_or_none() is not None
+
+
+async def ensure_cluster_hostname_unique(
+    db: AsyncSession,
+    hostname: str,
+    cluster_ids: Iterable[int],
+    *,
+    exclude_device_id: int | None = None,
+) -> None:
+    if await has_cluster_hostname_conflict(
+        db, hostname, cluster_ids, exclude_device_id=exclude_device_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"目标集群中已存在同名设备 '{hostname.strip()}'（同一集群内主机名必须唯一）",
+        )

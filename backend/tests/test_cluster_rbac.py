@@ -234,11 +234,38 @@ async def test_cluster_level_penetration_isolation_and_delegation(client: AsyncC
     assert (await client.get(f"/api/v1/urls/{url_b['id']}", headers=u_hdr)).status_code == 403
     assert (await client.get(f"/api/v1/subnets/{sub_b['id']}", headers=u_hdr)).status_code == 403
 
+    # Unauthorized cluster changes must be denied before reporting a name conflict.
+    denied = await client.put(
+        f"/api/v1/devices/{dev_a['id']}",
+        json={"hostname": dev_b["hostname"], "cluster_ids": [cl_b["id"]]},
+        headers=u_hdr,
+    )
+    assert denied.status_code == 403
+    assert cl_b["name"] not in denied.text
+
     # Global Search, Dashboard, and Excel Export must NOT leak Beta or public assets!
     s_beta = (await client.get("/api/v1/search", params={"q": "beta"}, headers=u_hdr)).json()
     assert s_beta["total"] == 0
     s_alpha = (await client.get("/api/v1/search", params={"q": "alpha"}, headers=u_hdr)).json()
     assert s_alpha["total"] >= 4
+    for group in s_alpha["groups"]:
+        expected = [] if group["entity_type"] == "cluster" else ["Cluster-Alpha"]
+        for hit in group["items"]:
+            assert hit["cluster_names"] == expected
+
+    async def search_names(q, headers):
+        response = await client.get("/api/v1/search", params={"q": q}, headers=headers)
+        return {
+            (item["entity_type"], item["id"]): item["cluster_names"]
+            for group in response.json()["groups"]
+            for item in group["items"]
+        }
+
+    shared_key = ("device", shared_dev["id"])
+    assert (await search_names("shared-node", u_hdr))[shared_key] == ["Cluster-Alpha"]
+    assert (await search_names("shared-node", admin_hdr))[shared_key] == ["Cluster-Alpha", "Cluster-Beta"]
+    assert (await search_names("orphan", admin_hdr))[("device", public_dev["id"])] == []
+    assert (await search_names("集群A网段", u_hdr))[("subnet", sub_a["id"])] == ["Cluster-Alpha"]
 
     dash = (await client.get("/api/v1/dashboard/summary", headers=u_hdr)).json()
     assert dash["counts"]["clusters"] == 1
@@ -311,3 +338,25 @@ async def test_cluster_level_penetration_isolation_and_delegation(client: AsyncC
     assert (await client.get(f"/api/v1/devices/{public_dev['id']}", headers=u_hdr)).status_code == 200
     assert (await client.put(f"/api/v1/devices/{dev_b['id']}", json={"owner": "hack"}, headers=u_hdr)).status_code == 403
     assert (await client.post(f"/api/v1/credentials/{cred_b['id']}/reveal", headers=u_hdr)).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_search_distinguishes_same_hostname_across_clusters(client: AsyncClient, auth_headers):
+    headers = auth_headers(await _get_admin_token(client))
+    expected = {}
+    for name in ("East", "West"):
+        cluster = await client.post("/api/v1/clusters", json={"name": name}, headers=headers)
+        device = await client.post(
+            "/api/v1/devices",
+            json={"hostname": "worker-01", "cluster_ids": [cluster.json()["id"]]},
+            headers=headers,
+        )
+        expected[device.json()["id"]] = [name]
+
+    response = await client.get("/api/v1/search", params={"q": "worker-01"}, headers=headers)
+    devices = next(g for g in response.json()["groups"] if g["entity_type"] == "device")
+    assert {item["id"]: item["cluster_names"] for item in devices["items"]} == expected
+
+    # Displaying the cluster name must not expand search matching to devices.
+    response = await client.get("/api/v1/search", params={"q": "East"}, headers=headers)
+    assert [g["entity_type"] for g in response.json()["groups"]] == ["cluster"]

@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 ImportMode = Literal["multi_sheet", "wide_table"]
 ConflictStrategy = Literal["skip", "merge_non_empty", "overwrite"]
@@ -45,6 +45,17 @@ class ExcelPreviewRequest(BaseModel):
     sheet_name: str | None = None
     column_mapping: dict[str, str] = Field(default_factory=dict)  # target_field -> source_header
     store_unmapped_to_extra: bool = True
+
+    @field_validator("column_mapping", mode="before")
+    @classmethod
+    def _clean_column_mapping(cls, v: Any) -> dict[str, str]:
+        if not isinstance(v, dict):
+            return {}
+        return {
+            str(k): str(val).strip()
+            for k, val in v.items()
+            if val is not None and str(val).strip()
+        }
 
 
 class ExcelRowResult(BaseModel):

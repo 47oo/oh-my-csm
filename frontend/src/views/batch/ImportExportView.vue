@@ -113,8 +113,18 @@ async function customUploadRequest({ file, onFinish, onError }: UploadCustomRequ
   }
 }
 
+function normalizedColumnMapping(): Record<string, string> {
+  const cleaned: Record<string, string> = {}
+  for (const [k, v] of Object.entries(importCfg.column_mapping)) {
+    if (v && v.trim()) {
+      cleaned[k] = v.trim()
+    }
+  }
+  return cleaned
+}
+
 function saveMappingPreset() {
-  localStorage.setItem(MAPPING_PRESET_KEY, JSON.stringify(importCfg.column_mapping))
+  localStorage.setItem(MAPPING_PRESET_KEY, JSON.stringify(normalizedColumnMapping()))
   message.success('已保存列映射预设到本地浏览器')
 }
 
@@ -149,7 +159,7 @@ async function runDryRunPreview() {
       error_mode: importCfg.error_mode,
       default_group_id: importCfg.default_group_id,
       sheet_name: importCfg.mode === 'wide_table' ? importCfg.sheet_name : null,
-      column_mapping: importCfg.mode === 'wide_table' ? importCfg.column_mapping : {},
+      column_mapping: importCfg.mode === 'wide_table' ? normalizedColumnMapping() : {},
       store_unmapped_to_extra: importCfg.store_unmapped_to_extra,
     })
     previewResult.value = res.data
@@ -173,7 +183,7 @@ async function runCommitImport() {
       error_mode: importCfg.error_mode,
       default_group_id: importCfg.default_group_id,
       sheet_name: importCfg.mode === 'wide_table' ? importCfg.sheet_name : null,
-      column_mapping: importCfg.mode === 'wide_table' ? importCfg.column_mapping : {},
+      column_mapping: importCfg.mode === 'wide_table' ? normalizedColumnMapping() : {},
       store_unmapped_to_extra: importCfg.store_unmapped_to_extra,
     })
     commitResult.value = res.data

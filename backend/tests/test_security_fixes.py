@@ -254,7 +254,7 @@ async def test_security_cross_boundary_attachment_excel_recycle_and_role_guards(
         {
             "02_设备": [
                 ["hostname", "device_type", "cluster_names", "description"],
-                ["sec-node-b", "physical", "Sec-Cluster-A", "HACKED"],  # unauthorized overwrite!
+                ["sec-node-b", "physical", "Sec-Cluster-B", "HACKED"],  # unauthorized cross-cluster overwrite!
             ],
             "03_网卡": [
                 ["device_hostname", "name", "nic_type"],

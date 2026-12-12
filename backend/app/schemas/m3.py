@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from app.schemas.system import AuditLogOut
 
@@ -56,6 +56,12 @@ class CredentialRevealOut(BaseModel):
 # ---------------- Global Search ----------------
 
 
+class SearchCluster(BaseModel):
+    id: int
+    name: str
+    env: str | None
+
+
 class SearchHit(BaseModel):
     entity_type: Literal["cluster", "device", "nic", "subnet", "ip", "service", "url"]
     id: int
@@ -64,6 +70,12 @@ class SearchHit(BaseModel):
     badge: str | None = None
     status: str | None = None
     group_name: str | None = None
+    clusters: list[SearchCluster] = Field(default_factory=list)
+
+    @computed_field
+    @property
+    def cluster_names(self) -> list[str]:
+        return [cluster.name for cluster in self.clusters]
 
 
 class SearchGroup(BaseModel):

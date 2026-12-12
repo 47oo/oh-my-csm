@@ -13,6 +13,7 @@ from app.core.permissions import AuthContext, get_current_auth
 from app.models.assets import (
     NIC,
     Cluster,
+    ClusterDevice,
     Device,
     IPAddress,
     Service,
@@ -23,7 +24,7 @@ from app.models.credentials import Credential
 from app.models.system import NetworkZone, OpsGroup
 from app.schemas.common import MessageResponse
 from app.schemas.m3 import RecycleBinItemOut
-from app.services.assets import format_ip_str, load_group_names
+from app.services.assets import format_ip_str, has_cluster_hostname_conflict, load_group_names
 from app.services.audit import record_audit
 from app.services.scope import ResolvedScope, resolve_scope
 
@@ -121,6 +122,19 @@ async def _check_restore_conflict(db: AsyncSession, entity_type: str, obj: Any) 
             ).scalar_one_or_none()
             if c is not None:
                 return f"序列号 '{obj.serial_number}' 已被其他活跃设备占用"
+        linked_cids = list(
+            (
+                await db.execute(
+                    select(ClusterDevice.cluster_id).where(ClusterDevice.device_id == obj.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if await has_cluster_hostname_conflict(
+            db, obj.hostname, linked_cids, exclude_device_id=obj.id
+        ):
+            return f"关联集群中已存在活跃的同名设备 '{obj.hostname}'，无法恢复"
 
     elif entity_type == "nic":
         dev = (
@@ -279,7 +293,7 @@ async def restore_item(
 
     model = RECYCLE_MODELS[entity_type]
     obj = (
-        await db.execute(select(model).where(model.id == item_id, model.deleted_at.is_not(None)))
+        await db.execute(select(model).where(model.id == item_id, model.deleted_at.is_not(None)).with_for_update())
     ).scalar_one_or_none()
     if obj is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="回收站中未找到该记录")

@@ -40,6 +40,7 @@ from app.schemas.excel import (
     WideFieldMeta,
 )
 from app.services.assets import (
+    ensure_cluster_hostname_unique,
     format_ip_str,
     get_default_zone_id,
     match_subnet_for_ip,
@@ -47,6 +48,7 @@ from app.services.assets import (
     normalize_ip,
     normalize_mac,
     parse_full_url,
+    require_device_group_change,
     validate_ip_in_subnet,
     validate_nic_parent,
 )
@@ -121,8 +123,9 @@ SHEET_DEFINITIONS: list[tuple[str, list[tuple[str, str]], list[Any]]] = [
             ("switch_port", "上联交换机口"),
             ("status", "状态(up/down)"),
             ("description", "备注"),
+            ("cluster_names", "所属设备集群(逗号分隔)"),
         ],
-        ["prod-node-01", "bond0", "bond", "", "aa:bb:cc:dd:ee:01", 10000, 120, "mode4-802.3ad", "SW01:GE1/0/1", "up", "示例聚合口"],
+        ["prod-node-01", "bond0", "bond", "", "aa:bb:cc:dd:ee:01", 10000, 120, "mode4-802.3ad", "SW01:GE1/0/1", "up", "示例聚合口", "生产核心K8s"],
     ),
     (
         "04_IP",
@@ -138,8 +141,9 @@ SHEET_DEFINITIONS: list[tuple[str, list[tuple[str, str]], list[Any]]] = [
             ("usage", "用途"),
             ("group_code", "归属分组编码"),
             ("description", "备注"),
+            ("cluster_names", "绑定设备集群(可选)"),
         ],
-        ["10.20.1.10", "host", "allocated", "default", "", "prod-node-01", "bond0", "true", "节点业务主IP", "", ""],
+        ["10.20.1.10", "host", "allocated", "default", "", "prod-node-01", "bond0", "true", "节点业务主IP", "", "", "生产核心K8s"],
     ),
     (
         "05_服务与端点",
@@ -174,8 +178,9 @@ SHEET_DEFINITIONS: list[tuple[str, list[tuple[str, str]], list[Any]]] = [
             ("ssl_expires_at", "SSL到期日(YYYY-MM-DD)"),
             ("group_code", "归属分组编码"),
             ("description", "备注"),
+            ("cluster_names", "关联服务集群(逗号分隔)"),
         ],
-        ["订单生产入口", "https://order.example.com/api", "external", "order-api", "10.20.1.10", "prod", "in_use", "2027-06-30", "", ""],
+        ["订单生产入口", "https://order.example.com/api", "external", "order-api", "10.20.1.10", "prod", "in_use", "2027-06-30", "", "", "生产核心K8s"],
     ),
 ]
 
@@ -184,8 +189,13 @@ STANDARD_SHEET_NAMES = {s[0] for s in SHEET_DEFINITIONS}
 WIDE_FIELDS: list[WideFieldMeta] = [
     WideFieldMeta(key="cluster_name", label="集群名称"),
     WideFieldMeta(key="device_hostname", label="设备主机名"),
-    WideFieldMeta(key="asset_code", label="资产编号"),
+    WideFieldMeta(key="asset_code", label="资产编号/编码"),
+    WideFieldMeta(key="serial_number", label="序列号 SN"),
     WideFieldMeta(key="device_type", label="设备类型"),
+    WideFieldMeta(key="os_info", label="操作系统"),
+    WideFieldMeta(key="spec_summary", label="配置摘要"),
+    WideFieldMeta(key="rack_location", label="机房机柜"),
+    WideFieldMeta(key="status", label="状态"),
     WideFieldMeta(key="nic_name", label="网卡名称"),
     WideFieldMeta(key="mac_address", label="MAC 地址"),
     WideFieldMeta(key="vlan_id", label="VLAN ID"),
@@ -200,30 +210,111 @@ WIDE_FIELDS: list[WideFieldMeta] = [
     WideFieldMeta(key="env", label="环境"),
     WideFieldMeta(key="owner", label="负责人"),
     WideFieldMeta(key="group_code", label="归属分组编码"),
+    WideFieldMeta(key="network_zone_code", label="网络域编码"),
     WideFieldMeta(key="description", label="备注"),
 ]
 
 WIDE_HEADER_HINTS: dict[str, list[str]] = {
-    "cluster_name": ["集群", "cluster"],
-    "device_hostname": ["主机", "设备", "hostname", "服务器"],
-    "asset_code": ["资产编号", "asset"],
-    "device_type": ["设备类型", "device_type"],
-    "nic_name": ["网卡", "nic", "接口"],
-    "mac_address": ["mac"],
-    "vlan_id": ["vlan"],
-    "ip_address": ["ip地址", "ip", "地址"],
-    "ip_type": ["ip类型", "vip"],
-    "service_name": ["服务", "service", "应用"],
-    "port": ["端口", "port"],
+    "cluster_name": ["集群名称", "业务集群", "所属集群", "集群", "cluster_name", "cluster"],
+    "device_hostname": ["设备主机名", "主机名", "服务器名", "设备名称", "设备名", "主机", "服务器", "设备", "device_hostname", "hostname"],
+    "asset_code": ["资产编号", "资产编码", "固资编号", "固资编码", "资产号", "asset_code", "asset"],
+    "serial_number": ["序列号sn", "序列号", "设备sn", "serial_number", "serial", "sn"],
+    "device_type": ["设备类型", "主机类型", "device_type"],
+    "os_info": ["操作系统", "系统版本", "os_info"],
+    "spec_summary": ["配置摘要", "硬件配置", "配置", "规格", "spec_summary", "spec"],
+    "rack_location": ["机房机柜", "机柜位置", "所在机柜", "机柜", "机房", "位置", "rack_location", "rack"],
+    "status": ["运行状态", "资产状态", "状态", "status"],
+    "nic_name": ["网卡名称", "网卡名", "网卡口", "网卡", "接口", "nic_name", "nic"],
+    "mac_address": ["mac地址", "物理地址", "mac_address", "mac"],
+    "vlan_id": ["vlan_id", "vlan"],
+    "ip_address": ["ip地址", "内网ip", "业务ip", "管理ip", "ip_address", "ip", "地址"],
+    "ip_type": ["ip类型", "ip_type", "vip"],
+    "service_name": ["服务名称", "应用名称", "应用名", "服务名", "服务", "应用", "service_name", "service"],
+    "port": ["服务端口", "监听端口", "端口号", "端口", "port"],
     "protocol": ["协议", "protocol"],
-    "url_name": ["入口名", "站点名", "url名称"],
-    "full_url": ["url", "域名", "访问地址", "链接"],
-    "access_type": ["内外网", "访问类型", "access"],
-    "env": ["环境", "env"],
-    "owner": ["负责人", "owner", "维护人"],
-    "group_code": ["分组", "group", "业务组"],
-    "description": ["备注", "说明", "desc"],
+    "url_name": ["url入口名", "入口名称", "入口名", "站点名", "url名称", "url_name"],
+    "full_url": ["完整url", "访问地址", "链接地址", "full_url", "url", "域名", "链接"],
+    "access_type": ["内外网类型", "访问类型", "内外网", "access_type", "access"],
+    "env": ["所属环境", "环境", "env"],
+    "owner": ["负责人", "维护人", "责任人", "owner"],
+    "group_code": ["归属分组编码", "归属分组", "运维分组", "业务组", "分组", "group_code", "group"],
+    "network_zone_code": ["网络域编码", "网络域", "安全域", "network_zone_code", "network_zone"],
+    "description": ["备注", "说明", "描述", "description", "desc"],
 }
+
+EXTRA_SHEET_SYNONYMS: dict[str, dict[str, str]] = {
+    "02_设备": {
+        "资产编码": "asset_code",
+        "固资编号": "asset_code",
+        "固资编码": "asset_code",
+        "资产号": "asset_code",
+        "主机": "hostname",
+        "服务器名": "hostname",
+        "设备名": "hostname",
+        "设备名称": "hostname",
+        "序列号": "serial_number",
+        "sn": "serial_number",
+        "配置": "spec_summary",
+        "机柜": "rack_location",
+        "机柜位置": "rack_location",
+        "所属集群": "cluster_names",
+        "集群": "cluster_names",
+        "集群名称": "cluster_names",
+        "归属分组": "group_code",
+        "网络域": "network_zone_code",
+    },
+    "03_网卡": {
+        "cluster_name": "cluster_names",
+        "所属集群": "cluster_names",
+        "集群": "cluster_names",
+        "集群名称": "cluster_names",
+    },
+    "04_IP": {
+        "所属集群": "cluster_names",
+        "集群": "cluster_names",
+        "集群名称": "cluster_names",
+    },
+    "06_URL": {
+        "cluster_name": "cluster_names",
+        "所属集群": "cluster_names",
+        "集群": "cluster_names",
+        "集群名称": "cluster_names",
+    },
+}
+
+
+def _strip_header_label(raw: str) -> str:
+    s = re.sub(r"\(.*?\)|（.*?）", "", raw.strip())
+    return s.replace("*", "").strip().lower()
+
+
+def _build_sheet_header_aliases() -> dict[str, dict[str, str]]:
+    aliases: dict[str, dict[str, str]] = {}
+    for sheet_name, cols, _ in SHEET_DEFINITIONS:
+        mapping: dict[str, str] = {}
+        for key, label in cols:
+            mapping[key.lower()] = key
+            mapping[label.strip().lower()] = key
+            stripped = _strip_header_label(label)
+            if stripped:
+                mapping[stripped] = key
+        for syn, target_key in EXTRA_SHEET_SYNONYMS.get(sheet_name, {}).items():
+            mapping[syn.lower()] = target_key
+        aliases[sheet_name] = mapping
+    return aliases
+
+
+SHEET_HEADER_ALIASES = _build_sheet_header_aliases()
+
+
+def _hint_matches_header(hint: str, header_low: str) -> bool:
+    if hint == header_low:
+        return True
+    # Short pure-ASCII tokens like "ip", "sn", "mac", "env", "url" must match on Latin boundaries
+    # so "ip" never matches inside "description" or "vip".
+    if hint.isascii() and hint.isalpha() and len(hint) <= 3:
+        return bool(re.search(rf"(?<![a-z]){re.escape(hint)}(?![a-z])", header_low))
+    return hint in header_low
 
 
 def _clean_cell(val: Any) -> str:
@@ -374,20 +465,30 @@ def save_and_inspect_upload(filename: str, content: bytes) -> ExcelUploadOut:
 
     detected_mode = "multi_sheet" if any(s.name in STANDARD_SHEET_NAMES for s in sheets) else "wide_table"
 
-    # Suggest column mapping for the first sheet if wide_table
+    # Suggest column mapping for the first sheet if wide_table (scored by exact match then hint length)
     suggested: dict[str, str] = {}
     if sheets:
         first_headers = sheets[0].headers
+        candidates: list[tuple[int, int, int, str, str]] = []
+        for f_idx, (field_key, hints) in enumerate(WIDE_HEADER_HINTS.items()):
+            for h_idx, h in enumerate(first_headers):
+                low = _strip_header_label(h)
+                best_score: tuple[int, int] | None = None
+                for hint in hints:
+                    if _hint_matches_header(hint, low):
+                        score = (1 if hint == low else 0, len(hint))
+                        if best_score is None or score > best_score:
+                            best_score = score
+                if best_score is not None:
+                    candidates.append((best_score[0], best_score[1], -f_idx - h_idx, field_key, h))
+        candidates.sort(reverse=True)
+        used_fields: set[str] = set()
         used_headers: set[str] = set()
-        for field_key, hints in WIDE_HEADER_HINTS.items():
-            for h in first_headers:
-                if h in used_headers:
-                    continue
-                low = h.lower()
-                if any(hint in low for hint in hints):
-                    suggested[field_key] = h
-                    used_headers.add(h)
-                    break
+        for _, _, _, field_key, h in candidates:
+            if field_key not in used_fields and h not in used_headers:
+                suggested[field_key] = h
+                used_fields.add(field_key)
+                used_headers.add(h)
 
     return ExcelUploadOut(
         upload_id=upload_id,
@@ -399,16 +500,45 @@ def save_and_inspect_upload(filename: str, content: bytes) -> ExcelUploadOut:
     )
 
 
-def _read_sheet_dicts(ws: Any) -> list[tuple[int, dict[str, str]]]:
+def _normalize_sheet_header(sheet_name: str, raw_header: str) -> str:
+    cleaned = raw_header.strip()
+    if not cleaned:
+        return ""
+    alias_map = SHEET_HEADER_ALIASES.get(sheet_name)
+    if not alias_map:
+        return cleaned
+    low = cleaned.lower()
+    if low in alias_map:
+        return alias_map[low]
+    stripped = _strip_header_label(cleaned)
+    if stripped in alias_map:
+        return alias_map[stripped]
+    return cleaned
+
+
+def _read_sheet_dicts(ws: Any, sheet_name: str = "") -> list[tuple[int, dict[str, str]]]:
     rows = list(ws.iter_rows(values_only=True))
     if not rows:
         return []
-    headers = [_clean_cell(c) for c in rows[0]]
+    raw_headers = [_clean_cell(c) for c in rows[0]]
+    headers = [_normalize_sheet_header(sheet_name, h) for h in raw_headers]
+    alias_map = SHEET_HEADER_ALIASES.get(sheet_name, {})
     start_idx = 1
     # Standard template has human-readable Chinese subtitle in row 2
     if len(rows) > 1:
         row2 = [_clean_cell(c) for c in rows[1]]
-        if any("*" in x for x in row2):
+        non_empty_row2 = [x for x in row2 if x]
+        is_subtitle_row = any("*" in x for x in non_empty_row2) or (
+            bool(alias_map)
+            and bool(non_empty_row2)
+            and all(
+                (x.lower() in alias_map or _strip_header_label(x) in alias_map)
+                and _normalize_sheet_header(sheet_name, x) == headers[idx]
+                for idx, x in enumerate(row2)
+                if x and idx < len(headers)
+            )
+        )
+        if is_subtitle_row:
             start_idx = 2
     out: list[tuple[int, dict[str, str]]] = []
     for idx in range(start_idx, len(rows)):
@@ -420,6 +550,16 @@ def _read_sheet_dicts(ws: Any) -> list[tuple[int, dict[str, str]]]:
     return out
 
 
+NON_NULLABLE_DEFAULTS: dict[str, str] = {
+    "device_type": "physical",
+    "status": "in_use",
+    "nic_type": "business",
+    "ip_type": "host",
+    "service_type": "application",
+    "access_type": "internal",
+}
+
+
 def _apply_field_update(
     obj: Any,
     updates: dict[str, Any],
@@ -428,6 +568,8 @@ def _apply_field_update(
     changed = False
     for k, v in updates.items():
         if strategy == "merge_non_empty" and (v is None or v == ""):
+            continue
+        if (v is None or v == "") and (k in NON_NULLABLE_DEFAULTS or k in {"hostname", "name"}):
             continue
         if getattr(obj, k) != v:
             setattr(obj, k, v)
@@ -507,13 +649,20 @@ async def run_excel_import(
         }
         for sname, stage_key in sheet_to_stage.items():
             if sname in wb.sheetnames:
-                for row_num, rec in _read_sheet_dicts(wb[sname]):
+                for row_num, rec in _read_sheet_dicts(wb[sname], sname):
                     stage_rows[stage_key].append((sname, row_num, rec))
     else:
         sname = req.sheet_name or wb.sheetnames[0]
         if sname not in wb.sheetnames:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Sheet '{sname}' 不存在")
         mapped_sources = set(req.column_mapping.values())
+        def _pick_mapped(src: dict[str, str], mapping_map: dict[str, str]) -> dict[str, Any]:
+            return {
+                stage_k: src[wide_k]
+                for wide_k, stage_k in mapping_map.items()
+                if wide_k in src
+            }
+
         for row_num, raw_rec in _read_sheet_dicts(wb[sname]):
             mapped: dict[str, str] = {}
             for target_k, source_h in req.column_mapping.items():
@@ -526,99 +675,102 @@ async def run_excel_import(
                         extra_kv[k] = v
 
             if mapped.get("cluster_name"):
-                stage_rows["cluster"].append(
-                    (
-                        sname,
-                        row_num,
-                        {
-                            "name": mapped["cluster_name"],
-                            "env": mapped.get("env") or None,
-                            "owner": mapped.get("owner") or None,
-                            "group_code": mapped.get("group_code") or "",
-                        },
-                    )
+                cl_rec = _pick_mapped(
+                    mapped,
+                    {
+                        "cluster_name": "name",
+                        "env": "env",
+                        "owner": "owner",
+                        "group_code": "group_code",
+                        "network_zone_code": "network_zone_code",
+                    },
                 )
+                stage_rows["cluster"].append((sname, row_num, cl_rec))
             if mapped.get("device_hostname"):
-                stage_rows["device"].append(
-                    (
-                        sname,
-                        row_num,
-                        {
-                            "hostname": mapped["device_hostname"],
-                            "asset_code": mapped.get("asset_code") or "",
-                            "device_type": mapped.get("device_type") or "physical",
-                            "env": mapped.get("env") or "",
-                            "owner": mapped.get("owner") or "",
-                            "cluster_names": mapped.get("cluster_name") or "",
-                            "group_code": mapped.get("group_code") or "",
-                            "description": mapped.get("description") or "",
-                            "_extra_attrs": extra_kv,
-                        },
-                    )
+                dev_rec = _pick_mapped(
+                    mapped,
+                    {
+                        "device_hostname": "hostname",
+                        "asset_code": "asset_code",
+                        "serial_number": "serial_number",
+                        "device_type": "device_type",
+                        "os_info": "os_info",
+                        "spec_summary": "spec_summary",
+                        "rack_location": "rack_location",
+                        "status": "status",
+                        "env": "env",
+                        "owner": "owner",
+                        "cluster_name": "cluster_names",
+                        "group_code": "group_code",
+                        "network_zone_code": "network_zone_code",
+                        "description": "description",
+                    },
                 )
+                dev_rec["_extra_attrs"] = extra_kv
+                stage_rows["device"].append((sname, row_num, dev_rec))
             if mapped.get("device_hostname") and mapped.get("nic_name"):
-                stage_rows["nic"].append(
-                    (
-                        sname,
-                        row_num,
-                        {
-                            "device_hostname": mapped["device_hostname"],
-                            "name": mapped["nic_name"],
-                            "mac_address": mapped.get("mac_address") or "",
-                            "vlan_id": mapped.get("vlan_id") or "",
-                        },
-                    )
+                nic_rec = _pick_mapped(
+                    mapped,
+                    {
+                        "device_hostname": "device_hostname",
+                        "nic_name": "name",
+                        "mac_address": "mac_address",
+                        "vlan_id": "vlan_id",
+                        "cluster_name": "cluster_names",
+                        "env": "env",
+                    },
                 )
+                stage_rows["nic"].append((sname, row_num, nic_rec))
             if mapped.get("ip_address"):
-                stage_rows["ip"].append(
-                    (
-                        sname,
-                        row_num,
-                        {
-                            "ip_address": mapped["ip_address"],
-                            "ip_type": mapped.get("ip_type") or "host",
-                            "device_hostname": mapped.get("device_hostname") or "",
-                            "nic_name": mapped.get("nic_name") or "",
-                            "group_code": mapped.get("group_code") or "",
-                            "usage": mapped.get("description") or "",
-                        },
-                    )
+                ip_rec = _pick_mapped(
+                    mapped,
+                    {
+                        "ip_address": "ip_address",
+                        "ip_type": "ip_type",
+                        "device_hostname": "device_hostname",
+                        "nic_name": "nic_name",
+                        "cluster_name": "cluster_names",
+                        "env": "env",
+                        "group_code": "group_code",
+                        "network_zone_code": "network_zone_code",
+                        "description": "usage",
+                    },
                 )
+                stage_rows["ip"].append((sname, row_num, ip_rec))
             if mapped.get("service_name"):
-                stage_rows["service"].append(
-                    (
-                        sname,
-                        row_num,
-                        {
-                            "service_name": mapped["service_name"],
-                            "env": mapped.get("env") or "",
-                            "owner": mapped.get("owner") or "",
-                            "group_code": mapped.get("group_code") or "",
-                            "cluster_name": mapped.get("cluster_name") or "",
-                            "device_hostname": mapped.get("device_hostname") or "",
-                            "ip_address": mapped.get("ip_address") or "",
-                            "port": mapped.get("port") or "",
-                            "protocol": mapped.get("protocol") or "tcp",
-                        },
-                    )
+                svc_rec = _pick_mapped(
+                    mapped,
+                    {
+                        "service_name": "service_name",
+                        "network_zone_code": "network_zone_code",
+                        "env": "env",
+                        "owner": "owner",
+                        "group_code": "group_code",
+                        "cluster_name": "cluster_name",
+                        "device_hostname": "device_hostname",
+                        "ip_address": "ip_address",
+                        "port": "port",
+                        "protocol": "protocol",
+                    },
                 )
+                stage_rows["service"].append((sname, row_num, svc_rec))
             if mapped.get("full_url"):
-                stage_rows["url"].append(
-                    (
-                        sname,
-                        row_num,
-                        {
-                            "name": mapped.get("url_name") or mapped.get("service_name") or mapped["full_url"],
-                            "full_url": mapped["full_url"],
-                            "access_type": mapped.get("access_type") or "internal",
-                            "service_name": mapped.get("service_name") or "",
-                            "entry_ip": mapped.get("ip_address") or "",
-                            "env": mapped.get("env") or "",
-                            "group_code": mapped.get("group_code") or "",
-                            "description": mapped.get("description") or "",
-                        },
-                    )
+                url_rec = _pick_mapped(
+                    mapped,
+                    {
+                        "url_name": "name",
+                        "network_zone_code": "network_zone_code",
+                        "cluster_name": "cluster_names",
+                        "full_url": "full_url",
+                        "access_type": "access_type",
+                        "service_name": "service_name",
+                        "ip_address": "entry_ip",
+                        "env": "env",
+                        "group_code": "group_code",
+                        "description": "description",
+                    },
                 )
+                stage_rows["url"].append((sname, row_num, url_rec))
     wb.close()
 
     def _resolve_group(code: str) -> int | None:
@@ -693,13 +845,31 @@ async def run_excel_import(
         async def _named_id(model: Any, name: str, env: str | None, *, exact: bool = False) -> int | None:
             if not name:
                 return None
-            stmt = select(model.id).where(model.name == name, model.deleted_at.is_(None))
-            if exact or env:
-                stmt = stmt.where(model.env == (env or None))
-            ids = list((await db.execute(stmt)).scalars())
-            if len(ids) > 1:
-                raise ValueError(f"名称 '{name}' 对应多个环境，请明确填写环境")
-            return ids[0] if ids else None
+            clean_env = (env or "").strip() or None
+            rows = (
+                await db.execute(
+                    select(model.id, model.env).where(model.name == name, model.deleted_at.is_(None))
+                )
+            ).all()
+            if not rows:
+                return None
+            if clean_env is not None:
+                exact_matches = [r[0] for r in rows if r[1] == clean_env]
+                if len(exact_matches) > 1:
+                    raise ValueError(f"名称 '{name}' 对应多个环境，请明确填写环境")
+                if len(exact_matches) == 1:
+                    return exact_matches[0]
+                if not exact and len(rows) == 1 and rows[0][1] is None:
+                    return rows[0][0]
+                return None
+            # When env is omitted/empty: if only one record with this name exists, match it
+            # rather than duplicating an env=None shadow record in wide-table / partial imports.
+            if len(rows) == 1:
+                return rows[0][0]
+            null_env_matches = [r[0] for r in rows if r[1] is None]
+            if exact and len(null_env_matches) == 1:
+                return null_env_matches[0]
+            raise ValueError(f"名称 '{name}' 对应多个环境，请明确填写环境")
 
         async def _cluster(name: str, rec: dict, *, exact: bool = False) -> int | None:
             return await _named_id(Cluster, name, rec.get("env"), exact=exact)
@@ -707,27 +877,161 @@ async def run_excel_import(
         async def _service(name: str, rec: dict, *, exact: bool = False) -> int | None:
             return await _named_id(Service, name, rec.get("env"), exact=exact)
 
-        async def _device(host: str, rec: dict, *, identity: bool = False) -> tuple[int, int | None] | None:
-            if not host:
-                return None
-            stmt = select(Device.id, Device.group_id).where(Device.deleted_at.is_(None))
-            asset_code = rec.get("asset_code") if identity else None
-            serial = rec.get("serial_number") if identity else None
+        async def _load_active_device_clusters(device_ids: list[int]) -> dict[int, set[int]]:
+            if not device_ids:
+                return {}
+            links = (
+                await db.execute(
+                    select(ClusterDevice.device_id, ClusterDevice.cluster_id)
+                    .join(Cluster, Cluster.id == ClusterDevice.cluster_id)
+                    .where(
+                        ClusterDevice.device_id.in_(device_ids),
+                        Cluster.deleted_at.is_(None),
+                    )
+                )
+            ).all()
+            out_map: dict[int, set[int]] = {}
+            for did, cid in links:
+                out_map.setdefault(did, set()).add(cid)
+            return out_map
+
+        async def _resolve_row_cluster_ids(rec: dict[str, Any]) -> list[int]:
+            raw_cl = (rec.get("cluster_names") or rec.get("cluster_name") or "").strip()
+            if not raw_cl:
+                return []
+            resolved: list[int] = []
+            for cname in [c.strip() for c in raw_cl.replace("，", ",").split(",") if c.strip()]:
+                cid = await _cluster(cname, rec)
+                if cid is None:
+                    raise ValueError(f"引用的集群 '{cname}' 不存在")
+                if cid not in resolved:
+                    resolved.append(cid)
+            return resolved
+
+        async def _device(
+            host: str,
+            rec: dict[str, Any],
+            *,
+            identity: bool = False,
+            seen_ids: set[int] | None = None,
+            target_cids: list[int] | None = None,
+        ) -> tuple[int, int | None] | None:
+            req_cids = set(
+                target_cids
+                if target_cids is not None
+                else await _resolve_row_cluster_ids(rec)
+            )
+            asset_code = (rec.get("asset_code") or "").strip() if identity else ""
+            serial = (rec.get("serial_number") or "").strip() if identity else ""
             if asset_code or serial:
                 terms = []
                 if asset_code:
                     terms.append(Device.asset_code == asset_code)
                 if serial:
                     terms.append(Device.serial_number == serial)
-                stmt = stmt.where(or_(*terms))
+                id_rows = (
+                    await db.execute(
+                        select(Device.id, Device.group_id).where(
+                            Device.deleted_at.is_(None),
+                            or_(*terms),
+                        )
+                    )
+                ).all()
+                if len(id_rows) > 1:
+                    raise ValueError(
+                        f"设备 '{host}' 的资产编号与序列号分别命中了不同设备，存在冲突"
+                    )
+                if len(id_rows) == 1:
+                    matched_id, matched_gid = id_rows[0][0], id_rows[0][1]
+                    if req_cids:
+                        existing_cl_map = await _load_active_device_clusters([matched_id])
+                        existing_cids = existing_cl_map.get(matched_id, set())
+                        if existing_cids and not (existing_cids & req_cids):
+                            raise ValueError(
+                                f"设备 '{host}' 的资产编号或序列号已被其他集群设备占用"
+                            )
+                    return (matched_id, matched_gid)
+
+            if not host:
+                return None
+            host_rows = (
+                await db.execute(
+                    select(
+                        Device.id,
+                        Device.group_id,
+                        Device.env,
+                        Device.asset_code,
+                        Device.serial_number,
+                    ).where(
+                        Device.deleted_at.is_(None),
+                        Device.hostname == host,
+                    )
+                )
+            ).all()
+            if not host_rows:
+                return None
+
+            dev_cids = await _load_active_device_clusters([r[0] for r in host_rows])
+            row_env = (rec.get("env") or "").strip() or None
+
+            if req_cids:
+                # Composite natural key: (hostname + cluster). Never match a device belonging ONLY to other clusters!
+                in_cluster = [r for r in host_rows if dev_cids.get(r[0], set()) & req_cids]
+                if in_cluster:
+                    candidates = in_cluster
+                    if row_env is not None and len(candidates) > 1:
+                        env_filtered = [r for r in candidates if r[2] == row_env]
+                        if env_filtered:
+                            candidates = env_filtered
+                elif identity:
+                    # Only an unclustered orphan device (not yet assigned to any cluster and not created in this batch)
+                    # may be claimed into the target cluster; devices in other clusters are strictly isolated.
+                    candidates = [
+                        r
+                        for r in host_rows
+                        if not dev_cids.get(r[0])
+                        and (not seen_ids or r[0] not in seen_ids)
+                        and (row_env is None or r[2] == row_env or r[2] is None)
+                    ]
+                else:
+                    candidates = []
             else:
-                stmt = stmt.where(Device.hostname == host)
-                if rec.get("env"):
-                    stmt = stmt.where(Device.env == rec["env"])
-            rows = (await db.execute(stmt)).all()
-            if len(rows) > 1:
-                raise ValueError(f"设备 '{host}' 匹配不唯一，请使用资产编号/SN 或明确环境")
-            return (rows[0][0], rows[0][1]) if rows else None
+                if row_env is not None:
+                    exact_env = [r for r in host_rows if r[2] == row_env]
+                    if exact_env:
+                        candidates = exact_env
+                    elif identity:
+                        candidates = [r for r in host_rows if r[2] is None]
+                    else:
+                        candidates = []
+                else:
+                    candidates = list(host_rows)
+
+            if identity and seen_ids and (asset_code or serial):
+                filtered = []
+                for r in candidates:
+                    rid, _, _, r_ac, r_sn = r
+                    if rid in seen_ids:
+                        ac_conflict = bool(asset_code and r_ac and r_ac != asset_code)
+                        sn_conflict = bool(serial and r_sn and r_sn != serial)
+                        if ac_conflict or sn_conflict:
+                            continue
+                    filtered.append(r)
+                candidates = filtered
+
+            if not candidates:
+                return None
+            if len(candidates) > 1:
+                if identity and (asset_code or serial):
+                    unassigned = [
+                        r
+                        for r in candidates
+                        if (not asset_code or not r[3]) and (not serial or not r[4])
+                    ]
+                    if len(unassigned) == 1:
+                        return (unassigned[0][0], unassigned[0][1])
+                raise ValueError(f"设备 '{host}' 匹配不唯一，请使用资产编号/SN、所属集群或明确环境")
+            return (candidates[0][0], candidates[0][1])
 
         nic_id_cache: dict[tuple[int, str], int] = {
             (did, nname): nid
@@ -745,7 +1049,7 @@ async def run_excel_import(
                 )
             ).all()
         }
-        def _try_lookup_ip_id(raw_ip_text: str) -> int | None:
+        def _try_lookup_ip_id(raw_ip_text: str, zone_code: str) -> int | None:
             cleaned = raw_ip_text.strip()
             if not cleaned:
                 return None
@@ -753,7 +1057,7 @@ async def run_excel_import(
                 norm = normalize_ip(cleaned)
             except HTTPException:
                 return None
-            return ip_id_cache.get((default_zone_id, norm))
+            return ip_id_cache.get((_resolve_zone(zone_code), norm))
 
         async def _audit_if_commit(action: str, etype: str, obj_id: int, label: str, gid: int | None):
             if commit_mode and batch_obj is not None:
@@ -827,9 +1131,11 @@ async def run_excel_import(
                 await row_sp.commit()
             except (ValueError, HTTPException, SQLAlchemyError) as exc:
                 await row_sp.rollback()
-                results.append(ExcelRowResult(sheet=sname, row_num=row_num, entity_type="cluster", natural_key=key, operation="error", reason=str(exc)))
+                reason = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                results.append(ExcelRowResult(sheet=sname, row_num=row_num, entity_type="cluster", natural_key=key, operation="error", reason=str(reason)))
 
         # ---- Stage 2: Devices ----
+        seen_device_ids: set[int] = set()
         for sname, row_num, rec in stage_rows["device"]:
             hostname = (rec.get("hostname") or "").strip()
             key = hostname or f"row-{row_num}"
@@ -838,41 +1144,64 @@ async def run_excel_import(
                 if not hostname:
                     raise ValueError("设备主机名不能为空")
                 gid = _resolve_group(rec.get("group_code") or "")
-                cl_str_pre = rec.get("cluster_names") or ""
-                target_cids = []
-                for cname in [c.strip() for c in cl_str_pre.replace("，", ",").split(",") if c.strip()]:
-                    cid = await _cluster(cname, rec)
-                    if cid is not None:
-                        target_cids.append(cid)
+                target_cids = await _resolve_row_cluster_ids(rec)
                 _check_import_perm(gid, target_cids or None)
+                for cl_id in target_cids:
+                    cl_obj = await db.get(Cluster, cl_id)
+                    assert cl_obj is not None
+                    await _require_existing_perm("cluster", cl_obj.id, cl_obj.group_id)
                 zid = _resolve_zone(rec.get("network_zone_code") or "")
                 extra_kv = rec.get("_extra_attrs") or {}
 
-                existing_dev_info = await _device(hostname, rec, identity=True)
+                existing_dev_info = await _device(
+                    hostname,
+                    rec,
+                    identity=True,
+                    seen_ids=seen_device_ids,
+                    target_cids=target_cids,
+                )
                 if existing_dev_info is not None:
                     target_dev_id = existing_dev_info[0]
-                    existing = await db.get(Device, target_dev_id)
+                    existing = await db.get(Device, target_dev_id, with_for_update=True)
                     assert existing is not None
                     await _require_existing_perm("device", existing.id, existing.group_id)
+                    existing_cl_map = await _load_active_device_clusters([target_dev_id])
+                    combined_cids = existing_cl_map.get(target_dev_id, set()) | set(target_cids)
+                    await ensure_cluster_hostname_unique(
+                        db,
+                        existing.hostname if req.conflict_strategy == "skip" else hostname,
+                        combined_cids,
+                        exclude_device_id=target_dev_id,
+                    )
+                    seen_device_ids.add(target_dev_id)
                     if req.conflict_strategy == "skip":
                         results.append(ExcelRowResult(sheet=sname, row_num=row_num, entity_type="device", natural_key=key, operation="skip", reason="已存在"))
                     else:
-                        merged_extra = {**(existing.extra_attrs or {}), **extra_kv} if extra_kv else existing.extra_attrs
+                        dev_updates: dict[str, Any] = {"hostname": hostname}
+                        for col_key in (
+                            "asset_code",
+                            "serial_number",
+                            "device_type",
+                            "env",
+                            "status",
+                            "os_info",
+                            "spec_summary",
+                            "rack_location",
+                            "owner",
+                            "description",
+                        ):
+                            if col_key in rec:
+                                dev_updates[col_key] = rec.get(col_key) or None
+                        if "group_code" in rec and (rec.get("group_code") or req.conflict_strategy == "overwrite"):
+                            require_device_group_change(auth, existing.group_id, gid)
+                            dev_updates["group_id"] = gid
+                        if "network_zone_code" in rec and rec.get("network_zone_code"):
+                            dev_updates["network_zone_id"] = zid
+                        if extra_kv:
+                            dev_updates["extra_attrs"] = {**(existing.extra_attrs or {}), **extra_kv}
                         changed = _apply_field_update(
                             existing,
-                            {
-                                "asset_code": rec.get("asset_code") or None,
-                                "serial_number": rec.get("serial_number") or None,
-                                "device_type": rec.get("device_type") or None,
-                                "env": rec.get("env") or None,
-                                "status": rec.get("status") or None,
-                                "os_info": rec.get("os_info") or None,
-                                "spec_summary": rec.get("spec_summary") or None,
-                                "rack_location": rec.get("rack_location") or None,
-                                "owner": rec.get("owner") or None,
-                                "description": rec.get("description") or None,
-                                "extra_attrs": merged_extra,
-                            },
+                            dev_updates,
                             req.conflict_strategy,
                         )
                         existing.updated_by = auth.user.id
@@ -882,6 +1211,7 @@ async def run_excel_import(
                             await _audit_if_commit("update", "device", existing.id, existing.hostname, existing.group_id)
                         results.append(ExcelRowResult(sheet=sname, row_num=row_num, entity_type="device", natural_key=key, operation=op_type))
                 else:
+                    await ensure_cluster_hostname_unique(db, hostname, target_cids)
                     target_dev = Device(
                         hostname=hostname,
                         asset_code=rec.get("asset_code") or None,
@@ -903,18 +1233,12 @@ async def run_excel_import(
                     db.add(target_dev)
                     await db.flush()
                     target_dev_id = target_dev.id
+                    seen_device_ids.add(target_dev_id)
                     await _audit_if_commit("create", "device", target_dev_id, hostname, gid)
                     results.append(ExcelRowResult(sheet=sname, row_num=row_num, entity_type="device", natural_key=key, operation="create"))
 
-                # Link clusters if provided (verify write permission on each target cluster)
-                cl_str = rec.get("cluster_names") or ""
-                for cname in [c.strip() for c in cl_str.replace("，", ",").split(",") if c.strip()]:
-                    cl_id = await _cluster(cname, rec)
-                    if cl_id is None:
-                        raise ValueError(f"引用的集群 '{cname}' 不存在")
-                    cl_obj = await db.get(Cluster, cl_id)
-                    assert cl_obj is not None
-                    await _require_existing_perm("cluster", cl_obj.id, cl_obj.group_id)
+                # All target clusters were authorized before matching the device.
+                for cl_id in target_cids:
                     link_exists = (
                         await db.execute(
                             select(ClusterDevice.cluster_id).where(
@@ -929,7 +1253,8 @@ async def run_excel_import(
                 await row_sp.commit()
             except (ValueError, HTTPException, SQLAlchemyError) as exc:
                 await row_sp.rollback()
-                results.append(ExcelRowResult(sheet=sname, row_num=row_num, entity_type="device", natural_key=key, operation="error", reason=str(exc)))
+                reason = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                results.append(ExcelRowResult(sheet=sname, row_num=row_num, entity_type="device", natural_key=key, operation="error", reason=str(reason)))
 
         # ---- Stage 3: NICs (support Bond parent_nic_name) ----
         for sname, row_num, rec in stage_rows["nic"]:
@@ -940,7 +1265,8 @@ async def run_excel_import(
             try:
                 if not dhost or not nname:
                     raise ValueError("所属设备主机名与网卡名均不能为空")
-                dev_info = await _device(dhost, rec)
+                target_cids = await _resolve_row_cluster_ids(rec)
+                dev_info = await _device(dhost, rec, target_cids=target_cids)
                 if dev_info is None:
                     raise ValueError(f"所属设备 '{dhost}' 不存在")
                 dev_id, dev_gid = dev_info
@@ -1026,8 +1352,9 @@ async def run_excel_import(
                 nic_dev_gid: int | None = None
                 dhost = (rec.get("device_hostname") or "").strip()
                 nname = (rec.get("nic_name") or "").strip()
+                target_cids = await _resolve_row_cluster_ids(rec)
                 if dhost and nname:
-                    dev_info = await _device(dhost, rec)
+                    dev_info = await _device(dhost, rec, target_cids=target_cids)
                     if dev_info is None:
                         raise ValueError(f"绑定设备 '{dhost}' 不存在")
                     dev_id, dev_gid = dev_info
@@ -1185,7 +1512,7 @@ async def run_excel_import(
                 ep_dev_info = await _device((rec.get("device_hostname") or "").strip(), rec)
                 ep_device_id = ep_dev_info[0] if ep_dev_info else None
                 ep_ip_str = (rec.get("ip_address") or "").strip()
-                ep_ip_id = _try_lookup_ip_id(ep_ip_str)
+                ep_ip_id = _try_lookup_ip_id(ep_ip_str, rec.get("network_zone_code") or "")
                 if ep_port or ep_cluster_id or ep_device_id or ep_ip_id:
                     read_scope = await resolve_scope(db, auth, "asset:read")
                     if ep_cluster_id is not None:
@@ -1257,7 +1584,21 @@ async def run_excel_import(
                 gid = _resolve_group(rec.get("group_code") or "")
                 svc_name = (rec.get("service_name") or "").strip()
                 svc_id = await _service(svc_name, rec) if svc_name else None
-                entry_ip_id = _try_lookup_ip_id(rec.get("entry_ip") or "")
+                target_cids = await _resolve_row_cluster_ids(rec)
+                if target_cids:
+                    if svc_id is None:
+                        raise ValueError("填写集群名称时必须关联已存在的服务")
+                    service_cluster_ids = set((
+                        await db.execute(
+                            select(ServiceEndpoint.cluster_id).where(
+                                ServiceEndpoint.service_id == svc_id,
+                                ServiceEndpoint.cluster_id.is_not(None),
+                            )
+                        )
+                    ).scalars().all())
+                    if not set(target_cids).issubset(service_cluster_ids):
+                        raise ValueError(f"关联服务 '{svc_name}' 不属于所填集群")
+                entry_ip_id = _try_lookup_ip_id(rec.get("entry_ip") or "", rec.get("network_zone_code") or "")
 
                 read_scope = await resolve_scope(db, auth, "asset:read")
                 svc_gid: int | None = None
@@ -1331,7 +1672,7 @@ async def run_excel_import(
                         results.append(ExcelRowResult(sheet=sname, row_num=row_num, entity_type="url", natural_key=parsed["full_url"], operation=op_type))
                 else:
                     obj = UrlEntry(
-                        name=(rec.get("name") or parsed["domain"]).strip(),
+                        name=(rec.get("name") or rec.get("service_name") or parsed["domain"]).strip(),
                         full_url=parsed["full_url"],
                         protocol=parsed["protocol"],
                         domain=parsed["domain"],
@@ -1605,6 +1946,7 @@ async def export_assets_workbook(
                     n.switch_port or "",
                     n.status,
                     n.description or "",
+                    ",".join(dev_clusters.get(n.device_id, [])),
                 ]
                 for n in nics
             ],
@@ -1627,6 +1969,9 @@ async def export_assets_workbook(
                     i.usage or "",
                     group_codes.get(i.group_id, "") if i.group_id else "",
                     i.description or "",
+                    ",".join(dev_clusters.get(nic_by_id[i.nic_id].device_id, []))
+                    if i.nic_id in nic_by_id
+                    else "",
                 ]
                 for i in ips
             ],
@@ -1677,6 +2022,11 @@ async def export_assets_workbook(
                     u.ssl_expires_at.strftime("%Y-%m-%d") if u.ssl_expires_at else "",
                     group_codes.get(u.group_id, "") if u.group_id else "",
                     u.description or "",
+                    ",".join(sorted({
+                        cl_by_id[ep.cluster_id].name
+                        for ep in endpoints
+                        if ep.service_id == u.service_id and ep.cluster_id in cl_by_id
+                    })),
                 ]
                 for u in urls
             ],

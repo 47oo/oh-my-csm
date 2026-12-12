@@ -2,6 +2,7 @@
 
 import io
 import subprocess
+import time
 from pathlib import Path
 
 import jwt
@@ -262,7 +263,7 @@ async def test_import_preview_proof_required_bound_and_expiring(client, admin):
     payload = jwt.decode(
         preview["preview_token"], settings.jwt_secret_key, algorithms=[settings.jwt_algorithm]
     )
-    for update in [{"sub": "9999"}, {"exp": 1}]:
+    for update in [{"sub": "9999"}, {"exp": int(time.time()) - 1}]:
         token = jwt.encode(
             {**payload, **update}, settings.jwt_secret_key, algorithm=settings.jwt_algorithm
         )
@@ -394,3 +395,143 @@ async def test_preview_does_not_authorize_changed_file_or_revoked_permissions(
     assert (
         await client.post("/api/v1/excel/commit", json=signed, headers=admin)
     ).status_code == 403
+
+
+def test_access_token_has_no_extra_expiry_window():
+    from app.core.security import decode_token
+
+    settings = get_settings()
+    token = jwt.encode(
+        {"exp": int(time.time()) - 1},
+        settings.jwt_secret_key,
+        algorithm=settings.jwt_algorithm,
+    )
+    with pytest.raises(jwt.ExpiredSignatureError):
+        decode_token(token)
+
+
+@pytest.mark.asyncio
+async def test_search_preserves_same_named_cluster_ids(client, admin):
+    clusters = [
+        await create(client, admin, "clusters", {"name": "app", "env": env})
+        for env in ("prod", "test")
+    ]
+    await create(
+        client,
+        admin,
+        "devices",
+        {
+            "hostname": "shared-worker",
+            "cluster_ids": [c["id"] for c in clusters],
+        },
+    )
+    search = await client.get("/api/v1/search", params={"q": "shared-worker"}, headers=admin)
+    hit = search.json()["groups"][0]["items"][0]
+    assert hit["clusters"] == [
+        {"id": c["id"], "name": c["name"], "env": c["env"]} for c in clusters
+    ]
+
+
+@pytest.mark.asyncio
+async def test_excel_group_transfer_requires_both_groups(client, admin):
+    source = await create(client, admin, "groups", {"name": "Source", "code": "source"})
+    dest = await create(client, admin, "groups", {"name": "Dest", "code": "dest"})
+    cluster = await create(client, admin, "clusters", {"name": "shared"})
+    device = await create(
+        client,
+        admin,
+        "devices",
+        {
+            "hostname": "shared-host",
+            "group_id": source["id"],
+            "cluster_ids": [cluster["id"]],
+        },
+    )
+    roles = (await client.get("/api/v1/roles", headers=admin)).json()
+    role = next(r["id"] for r in roles if r["code"] == "ops_editor")
+    login = {"username": "dest_editor", "password": "EditorPassword123"}
+    await create(
+        client,
+        admin,
+        "users",
+        {
+            **login,
+            "display_name": "Editor",
+            "must_change_password": False,
+            "assignments": [{"group_id": dest["id"], "role_id": role}],
+            "cluster_assignments": [{"cluster_id": cluster["id"], "role_id": role}],
+        },
+    )
+    token = await create(client, admin, "auth/login", login)
+    headers = {"Authorization": "Bearer " + token["access_token"]}
+    for target in ("dest", ""):
+        body = await upload(
+            client,
+            headers,
+            {
+                "02_设备": [
+                    ["hostname", "cluster_names", "group_code"],
+                    ["shared-host", "shared", target],
+                ]
+            },
+        )
+        body["conflict_strategy"] = "overwrite"
+        preview = await create(client, headers, "excel/preview", body)
+        assert not preview["can_commit"]
+        assert "权限" in preview["errors"][0]["reason"]
+    saved = await client.get(f"/api/v1/devices/{device['id']}", headers=admin)
+    assert saved.json()["group_id"] == source["id"]
+
+
+@pytest.mark.asyncio
+async def test_wide_import_links_endpoint_and_url_in_mapped_zone(client, admin, db_session):
+    from app.models.assets import IPAddress, ServiceEndpoint, UrlEntry
+
+    zone = await create(client, admin, "network-zones", {"name": "Isolated", "code": "isolated"})
+    address = "10.2.3.4"
+    await create(client, admin, "ips", {"ip_address": address})
+    columns = ["network_zone_code", "ip_address", "service_name", "port", "full_url"]
+    body = await upload(
+        client,
+        admin,
+        {"Sheet1": [columns, ["isolated", address, "api", 443, "https://api.example.com"]]},
+    )
+    body.update(mode="wide_table", sheet_name="Sheet1", column_mapping={c: c for c in columns})
+    result = await preview_and_commit(client, headers=admin, json=body)
+    assert result.json()["failed_count"] == 0, result.text
+    ip_id = (
+        await db_session.execute(
+            select(IPAddress.id).where(IPAddress.network_zone_id == zone["id"])
+        )
+    ).scalar_one()
+    assert (await db_session.execute(select(ServiceEndpoint.ip_id))).scalar_one() == ip_id
+    assert (await db_session.execute(select(UrlEntry.entry_ip_id))).scalar_one() == ip_id
+
+
+@pytest.mark.asyncio
+async def test_postgres_cluster_hostname_writers_serialize(db_session):
+    import asyncio
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    from app.models.assets import Cluster, ClusterDevice, Device
+    from app.services.assets import get_default_zone_id, has_cluster_hostname_conflict
+
+    if db_session.bind.dialect.name != "postgresql":
+        pytest.skip("Row locks require PostgreSQL")
+    cluster = Cluster(name="concurrent")
+    device = Device(hostname="worker", network_zone_id=await get_default_zone_id(db_session))
+    db_session.add_all([cluster, device])
+    await db_session.commit()
+    assert not await has_cluster_hostname_conflict(db_session, "worker", [cluster.id])
+    db_session.add(ClusterDevice(cluster_id=cluster.id, device_id=device.id))
+    await db_session.flush()
+    async with AsyncSession(db_session.bind) as other:
+        await other.execute(select(Cluster.id))
+        waiter = asyncio.create_task(has_cluster_hostname_conflict(other, "worker", [cluster.id]))
+        try:
+            done, _ = await asyncio.wait({waiter}, timeout=0.2)
+        finally:
+            await db_session.commit()
+        assert await asyncio.wait_for(waiter, 5)
+        assert not done
