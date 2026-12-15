@@ -33,6 +33,7 @@ from app.schemas.common import MessageResponse, PageResponse
 from app.schemas.system import AuditLogOut
 from app.services.assets import (
     format_ip_str,
+    load_device_cluster_labels,
     load_entity_tags,
     load_group_names,
     sync_entity_tags,
@@ -163,6 +164,7 @@ async def _resolve_endpoints(
         | {ip_obj.group_id for ip_obj in ips.values() if ip_obj.group_id}
     )
     gnames = await load_group_names(db, gids)
+    _, dev_cluster_map = await load_device_cluster_labels(db, devices.keys())
 
     ep_outs: list[ServiceEndpointOut] = []
     for e in endpoints:
@@ -182,6 +184,11 @@ async def _resolve_endpoints(
                 cluster_name=c.name if c else None,
                 device_id=e.device_id,
                 device_hostname=d.hostname if d else None,
+                device_cluster_names=(
+                    []
+                    if (d is None or is_card_restricted(scope, "device", d.id, d.group_id))
+                    else dev_cluster_map.get(d.id, [])
+                ),
                 ip_id=e.ip_id,
                 ip_address=format_ip_str(ip_obj.ip_address) if ip_obj else None,
                 listen_ip_text=e.listen_ip_text,

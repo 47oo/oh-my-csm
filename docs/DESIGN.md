@@ -156,7 +156,8 @@ erDiagram
 5. **URL 与域名**：
    - 域名不拆独立管理表，直接作为 `urls.domain` 索引字段支持按域名聚合、筛选与证书到期告警；`urls.service_id` 允许为空，便于整合老表格中“暂未对应具体服务”的独立入口。
 6. **唯一性与重名策略**：
-   - `devices.asset_code`（资产编号）与 `devices.serial_number`（SN）非空时全局唯一；`devices.hostname` 允许跨环境/跨集群重名，但接口和导入预览会返回 `duplicate_hostname_warning` 高亮提示。
+   - `devices.asset_code`（资产编号）与 `devices.serial_number`（SN）非空时全局唯一；同一活跃集群内 `devices.hostname` 必须唯一（区分大小写，冲突返回 409 拦截）。
+   - **不同集群**下的相同 `hostname` 属于正常业务隔离，**不算重名设备**（不触发保存告警、不进入看板重名提醒、Excel 预览不提示）；仅当同名设备中存在未绑定任何活跃集群的游离设备（含「无集群 vs 无集群」及「有集群 vs 无集群」）时才视为重名，允许保存/导入并在用户可读范围内通过接口 `warnings`、Excel Dry-run 预览说明及首页看板「重名设备提醒」（按同名总数展示，支持点击跳转筛选）提示，待游离设备绑定至不冲突集群后自动消除。
    - 同一台设备下网卡名 `(device_id, name)` 唯一；非空 MAC 地址在同网络域内重复时发出提示告警（因 Bond 聚合口与子成员口 MAC 可能一致，不强制唯一阻断）。
 
 ---

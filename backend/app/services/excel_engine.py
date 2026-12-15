@@ -40,9 +40,11 @@ from app.schemas.excel import (
     WideFieldMeta,
 )
 from app.services.assets import (
+    build_duplicate_hostname_warning,
     ensure_cluster_hostname_unique,
     format_ip_str,
     get_default_zone_id,
+    load_device_cluster_labels,
     match_subnet_for_ip,
     normalize_cidr,
     normalize_ip,
@@ -1136,6 +1138,7 @@ async def run_excel_import(
 
         # ---- Stage 2: Devices ----
         seen_device_ids: set[int] = set()
+        stage2_preview_checks: list[tuple[int, int, str]] = []
         for sname, row_num, rec in stage_rows["device"]:
             hostname = (rec.get("hostname") or "").strip()
             key = hostname or f"row-{row_num}"
@@ -1160,6 +1163,8 @@ async def run_excel_import(
                     seen_ids=seen_device_ids,
                     target_cids=target_cids,
                 )
+                row_op: Any = "skip"
+                final_hostname = hostname
                 if existing_dev_info is not None:
                     target_dev_id = existing_dev_info[0]
                     existing = await db.get(Device, target_dev_id, with_for_update=True)
@@ -1175,6 +1180,8 @@ async def run_excel_import(
                     )
                     seen_device_ids.add(target_dev_id)
                     if req.conflict_strategy == "skip":
+                        row_op = "skip"
+                        final_hostname = existing.hostname
                         results.append(ExcelRowResult(sheet=sname, row_num=row_num, entity_type="device", natural_key=key, operation="skip", reason="已存在"))
                     else:
                         dev_updates: dict[str, Any] = {"hostname": hostname}
@@ -1207,6 +1214,8 @@ async def run_excel_import(
                         existing.updated_by = auth.user.id
                         await db.flush()
                         op_type = "update" if changed else "skip"
+                        row_op = op_type
+                        final_hostname = existing.hostname
                         if changed:
                             await _audit_if_commit("update", "device", existing.id, existing.hostname, existing.group_id)
                         results.append(ExcelRowResult(sheet=sname, row_num=row_num, entity_type="device", natural_key=key, operation=op_type))
@@ -1234,6 +1243,7 @@ async def run_excel_import(
                     await db.flush()
                     target_dev_id = target_dev.id
                     seen_device_ids.add(target_dev_id)
+                    row_op = "create"
                     await _audit_if_commit("create", "device", target_dev_id, hostname, gid)
                     results.append(ExcelRowResult(sheet=sname, row_num=row_num, entity_type="device", natural_key=key, operation="create"))
 
@@ -1251,10 +1261,30 @@ async def run_excel_import(
                         db.add(ClusterDevice(cluster_id=cl_id, device_id=target_dev_id))
                 await db.flush()
                 await row_sp.commit()
+                if not commit_mode and row_op in {"create", "update"}:
+                    stage2_preview_checks.append((len(results) - 1, target_dev_id, final_hostname))
             except (ValueError, HTTPException, SQLAlchemyError) as exc:
                 await row_sp.rollback()
                 reason = exc.detail if isinstance(exc, HTTPException) else str(exc)
                 results.append(ExcelRowResult(sheet=sname, row_num=row_num, entity_type="device", natural_key=key, operation="error", reason=str(reason)))
+
+        if not commit_mode and stage2_preview_checks:
+            preview_read_scope = await resolve_scope(db, auth, "asset:read")
+            final_cl_map = await _load_active_device_clusters(
+                [dev_id for _, dev_id, _ in stage2_preview_checks]
+            )
+            for res_idx, dev_id, dev_host in stage2_preview_checks:
+                if results[res_idx].reason:
+                    continue
+                dup_warn = await build_duplicate_hostname_warning(
+                    db,
+                    dev_host,
+                    final_cl_map.get(dev_id, set()),
+                    scope=preview_read_scope,
+                    exclude_device_id=dev_id,
+                )
+                if dup_warn:
+                    results[res_idx].reason = dup_warn
 
         # ---- Stage 3: NICs (support Bond parent_nic_name) ----
         for sname, row_num, rec in stage_rows["nic"]:
@@ -2033,6 +2063,7 @@ async def export_assets_workbook(
         )
     else:
         # Flattened wide-table overview
+        _, wide_dev_clusters = await load_device_cluster_labels(db, dev_by_id.keys())
         ws = wb.create_sheet(title="运维台账宽表")
         headers = [
             "资产类型",
@@ -2056,13 +2087,17 @@ async def export_assets_workbook(
         for i in ips:
             nic = nic_by_id.get(i.nic_id) if i.nic_id else None
             dev = dev_by_id.get(nic.device_id) if nic else None
+            dev_label = ""
+            if dev:
+                cl_labels = wide_dev_clusters.get(dev.id, [])
+                dev_label = f"{dev.hostname} ({', '.join(cl_labels)})" if cl_labels else dev.hostname
             ws.append(
                 [
                     f"IP({i.ip_type})",
                     format_ip_str(i.ip_address),
                     format_ip_str(i.ip_address),
                     f"{nic.name} ({nic.mac_address or '-'})" if nic else "",
-                    dev.hostname if dev else "",
+                    dev_label,
                     "",
                     dev.env if dev and dev.env else "",
                     i.status,

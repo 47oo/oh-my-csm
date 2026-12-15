@@ -61,6 +61,7 @@ export interface SubnetIpCell {
   nic_id: number | null
   device_id: number | null
   device_hostname: string | null
+  device_cluster_names?: string[]
   usage: string | null
   is_gateway: boolean
 }
@@ -150,6 +151,7 @@ export interface NicItem {
   id: number
   device_id: number
   device_hostname: string | null
+  device_cluster_names?: string[]
   group_id: number | null
   parent_nic_id: number | null
   parent_nic_name: string | null
@@ -208,6 +210,7 @@ export interface IpItem {
   nic_name: string | null
   device_id: number | null
   device_hostname: string | null
+  device_cluster_names?: string[]
   group_id: number | null
   group_name: string | null
   ip_address: string
@@ -242,6 +245,7 @@ export interface ServiceEndpointItem {
   cluster_name: string | null
   device_id: number | null
   device_hostname: string | null
+  device_cluster_names?: string[]
   ip_id: number | null
   ip_address: string | null
   listen_ip_text: string | null

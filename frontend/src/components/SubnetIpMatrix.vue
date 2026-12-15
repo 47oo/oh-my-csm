@@ -83,7 +83,15 @@ const listColumns: DataTableColumns<IpItem> = [
   },
   { title: '类型', key: 'ip_type', width: 90, render: (r) => h(NTag, { size: 'small', type: r.ip_type === 'vip' ? 'warning' : 'info' }, { default: () => r.ip_type }) },
   { title: '状态', key: 'status', width: 100 },
-  { title: '绑定设备 / 网卡', key: 'nic', render: (r) => (r.device_hostname ? `${r.device_hostname} : ${r.nic_name}` : '未绑定网卡') },
+  {
+    title: '绑定设备 / 网卡',
+    key: 'nic',
+    render: (r) => {
+      if (!r.device_hostname) return '未绑定网卡'
+      const clusters = r.device_cluster_names?.length ? ` (${r.device_cluster_names.join(', ')})` : ''
+      return `${r.device_hostname}${clusters} : ${r.nic_name}`
+    },
+  },
   { title: '用途', key: 'usage' },
 ]
 </script>
@@ -126,6 +134,7 @@ const listColumns: DataTableColumns<IpItem> = [
               <div class="font-semibold">{{ cell.ip }}</div>
               <div>状态: {{ cell.status }} {{ cell.is_gateway ? '(网关)' : '' }}</div>
               <div v-if="cell.device_hostname">设备: {{ cell.device_hostname }}</div>
+              <div v-if="cell.device_cluster_names?.length">集群: {{ cell.device_cluster_names.join(', ') }}</div>
               <div v-if="cell.usage">用途: {{ cell.usage }}</div>
             </div>
           </n-tooltip>

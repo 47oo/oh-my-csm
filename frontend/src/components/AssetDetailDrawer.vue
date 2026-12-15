@@ -379,7 +379,17 @@ const audits = computed<AuditLogItem[]>(() => detail.value?.recent_audits || [])
                 :columns="[
                   { title: '协议/端口', key: 'port', width: 110, render: (r: any) => `${String(r.protocol || '').toUpperCase()}:${r.port || '-'}` },
                   { title: 'IP', key: 'ip', render: (r: any) => r.ip_address || r.listen_ip_text || '—' },
-                  { title: '设备/集群', key: 'host', render: (r: any) => r.device_hostname || r.cluster_name || '—' },
+                  {
+                    title: '设备/集群',
+                    key: 'host',
+                    render: (r: any) => {
+                      if (r.device_hostname) {
+                        const cl = r.cluster_name || (r.device_cluster_names?.length ? r.device_cluster_names.join(', ') : '')
+                        return cl ? `${r.device_hostname} (${cl})` : r.device_hostname
+                      }
+                      return r.cluster_name || '—'
+                    },
+                  },
                   { title: '角色', key: 'endpoint_role', width: 90 },
                 ]"
               />

@@ -25,7 +25,20 @@ let total = 0
 let generation = 0
 const label = (r: Record<string, any>) => {
   const name = r.ip_address || r.cidr || r.hostname || r.display_name || r.name || `#${r.id}`
-  const context = r.device_hostname || r.env || r.username
+  const clusters = Array.isArray(r.cluster_names) && r.cluster_names.length
+    ? r.cluster_names.join(', ')
+    : Array.isArray(r.device_cluster_names) && r.device_cluster_names.length
+      ? r.device_cluster_names.join(', ')
+      : ''
+  if (r.device_hostname) {
+    const hostCtx = clusters ? `${r.device_hostname} · ${clusters}` : r.device_hostname
+    return `${name} (${hostCtx})`
+  }
+  if (r.hostname) {
+    const parts = [clusters, r.env].filter(Boolean)
+    return parts.length ? `${name} (${parts.join(' · ')})` : name
+  }
+  const context = r.env || r.username
   return context ? `${name} (${context})` : name
 }
 const options = computed(() => {

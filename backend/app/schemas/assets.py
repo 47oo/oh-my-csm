@@ -90,6 +90,7 @@ class SubnetIpCellOut(BaseModel):
     nic_id: int | None = None
     device_id: int | None = None
     device_hostname: str | None = None
+    device_cluster_names: list[str] = Field(default_factory=list)
     usage: str | None = None
     is_gateway: bool = False
 
@@ -309,6 +310,7 @@ class NicOut(BaseModel):
     id: int
     device_id: int
     device_hostname: str | None = None
+    device_cluster_names: list[str] = Field(default_factory=list)
     group_id: int | None = None
     parent_nic_id: int | None = None
     parent_nic_name: str | None = None
@@ -399,6 +401,7 @@ class IpOut(BaseModel):
     nic_name: str | None = None
     device_id: int | None = None
     device_hostname: str | None = None
+    device_cluster_names: list[str] = Field(default_factory=list)
     group_id: int | None = None
     group_name: str | None = None
     ip_address: str
@@ -458,6 +461,7 @@ class ServiceEndpointOut(BaseModel):
     cluster_name: str | None = None
     device_id: int | None = None
     device_hostname: str | None = None
+    device_cluster_names: list[str] = Field(default_factory=list)
     ip_id: int | None = None
     ip_address: str | None = None
     listen_ip_text: str | None = None

@@ -349,7 +349,15 @@ onMounted(loadData)
           :columns="[
             { title: '协议/端口', key: 'port', width: 110, render: (r: ServiceEndpointItem) => `${r.protocol.toUpperCase()}:${r.port ?? '-'}` },
             { title: 'IP', key: 'ip', render: (r: ServiceEndpointItem) => r.ip_address || r.listen_ip_text || '—' },
-            { title: '设备', key: 'device_hostname', render: (r: ServiceEndpointItem) => r.device_hostname || '—' },
+            {
+              title: '设备',
+              key: 'device_hostname',
+              render: (r: ServiceEndpointItem) => {
+                if (!r.device_hostname) return '—'
+                const clusters = r.device_cluster_names?.length ? ` (${r.device_cluster_names.join(', ')})` : ''
+                return `${r.device_hostname}${clusters}`
+              },
+            },
             { title: '集群', key: 'cluster_name', render: (r: ServiceEndpointItem) => r.cluster_name || '—' },
             { title: '角色', key: 'endpoint_role', width: 90 },
             {

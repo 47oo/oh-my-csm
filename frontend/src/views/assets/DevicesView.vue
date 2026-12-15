@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import RemoteAssetSelect from '@/components/RemoteAssetSelect.vue'
-import { h, onMounted, reactive, ref } from 'vue'
+import { h, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import { NButton, NPopconfirm, NSpace, NTag, useMessage, type DataTableColumns } from 'naive-ui'
 import { deviceApi, type DeviceItem } from '@/api/assets'
 import { extractErrorMessage } from '@/api/client'
@@ -9,6 +10,7 @@ import { useOptionsStore } from '@/stores/options'
 import AssetDetailDrawer from '@/components/AssetDetailDrawer.vue'
 import BatchActionBar from '@/components/BatchActionBar.vue'
 
+const route = useRoute()
 const auth = useAuthStore()
 const options = useOptionsStore()
 const message = useMessage()
@@ -18,7 +20,8 @@ const items = ref<DeviceItem[]>([])
 const selectedIds = ref<number[]>([])
 const total = ref(0)
 const filters = reactive({
-  q: '',
+  q: typeof route.query.q === 'string' ? route.query.q : '',
+  cluster_id: null as number | null,
   device_type: null as string | null,
   env: null as string | null,
   group_id: null as number | null,
@@ -55,6 +58,7 @@ async function loadData() {
     await options.ensureLoaded()
     const dRes = await deviceApi.list({
         q: filters.q || undefined,
+        cluster_id: filters.cluster_id || undefined,
         device_type: filters.device_type || undefined,
         env: filters.env || undefined,
         group_id: filters.group_id || undefined,
@@ -223,6 +227,18 @@ const columns: DataTableColumns<DeviceItem> = [
   },
 ]
 
+watch(
+  () => route.query.q,
+  (qVal) => {
+    const nextQ = typeof qVal === 'string' ? qVal : ''
+    if (nextQ !== filters.q) {
+      filters.q = nextQ
+      filters.page = 1
+      loadData()
+    }
+  },
+)
+
 onMounted(loadData)
 </script>
 
@@ -231,6 +247,7 @@ onMounted(loadData)
     <template #header-extra>
       <n-space>
         <n-input v-model:value="filters.q" placeholder="搜索主机名/资产编号/SN/机柜" clearable class="w-200px" @keyup.enter="loadData" />
+        <RemoteAssetSelect v-model:value="filters.cluster_id" clearable filterable placeholder="所属集群" class="w-160px" entity="clusters" />
         <n-select v-model:value="filters.device_type" clearable placeholder="设备类型" class="w-120px" :options="options.dictOptions('device_type')" />
         <n-select v-model:value="filters.env" clearable placeholder="环境" class="w-100px" :options="options.dictOptions('env')" />
         <n-button @click="() => { filters.page = 1; loadData() }">查询</n-button>

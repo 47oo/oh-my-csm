@@ -22,7 +22,7 @@ from app.schemas.m3 import (
     TopSubnetAlert,
 )
 from app.schemas.system import AuditLogOut
-from app.services.assets import subnet_capacity
+from app.services.assets import find_duplicate_hostname_alerts, subnet_capacity
 from app.services.scope import (
     ResolvedScope,
     apply_audit_scope_filter,
@@ -220,19 +220,8 @@ async def get_dashboard_summary(
         "devices_without_group": devices_no_group,
     }
 
-    # 4. Duplicate hostnames alert
-    dev_scoped = apply_scope_filter(
-        select(Device.hostname).where(Device.deleted_at.is_(None)), Device, "device", scope
-    ).subquery()
-    dup_rows = (
-        await db.execute(
-            select(dev_scoped.c.hostname, func.count().label("cnt"))
-            .group_by(dev_scoped.c.hostname)
-            .having(func.count() > 1)
-            .order_by(func.count().desc())
-            .limit(10)
-        )
-    ).all()
+    # 4. Duplicate hostnames alert (same hostname across disjoint clusters is NOT duplicate)
+    dup_rows = await find_duplicate_hostname_alerts(db, scope, limit=10)
     duplicate_hostnames = [
         DuplicateHostnameAlert(hostname=h, count=int(c)) for h, c in dup_rows
     ]

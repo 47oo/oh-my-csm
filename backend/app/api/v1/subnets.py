@@ -30,6 +30,7 @@ from app.services.assets import (
     get_default_zone_id,
     get_subnet_ip_map,
     get_zone_subnet_ip_map,
+    load_device_cluster_labels,
     load_entity_tags,
     load_group_names,
     load_zone_names,
@@ -394,6 +395,10 @@ async def get_subnet_matrix(
         ).all()
         nic_device_map = {nid: (did, dhost, nname) for nid, nname, did, dhost in rows}
 
+    _, dev_cluster_map = await load_device_cluster_labels(
+        db, {info[0] for info in nic_device_map.values()}
+    )
+
     stats = {
         "total": subnet_out.total_capacity,
         "allocated": 0,
@@ -441,6 +446,7 @@ async def get_subnet_matrix(
                         nic_id=rec.nic_id if can_see else None,
                         device_id=dev_info[0] if dev_info else None,
                         device_hostname=dev_info[1] if dev_info else (None if can_see else "已占用（无权查看）"),
+                        device_cluster_names=dev_cluster_map.get(dev_info[0], []) if dev_info else [],
                         usage=rec.usage if can_see else None,
                         is_gateway=is_gw,
                     )
@@ -483,6 +489,7 @@ async def get_subnet_matrix(
                 nic_name=dev_info[2] if dev_info else None,
                 device_id=dev_info[0] if dev_info else None,
                 device_hostname=dev_info[1] if dev_info else None,
+                device_cluster_names=dev_cluster_map.get(dev_info[0], []) if dev_info else [],
                 group_id=r.group_id,
                 group_name=group_names.get(r.group_id) if r.group_id else None,
                 ip_address=format_ip_str(r.ip_address),

@@ -23,6 +23,7 @@ from app.schemas.common import MessageResponse, PageResponse
 from app.schemas.system import AuditLogOut
 from app.services.assets import (
     format_ip_str,
+    load_device_cluster_labels,
     load_entity_tags,
     load_group_names,
     normalize_mac,
@@ -52,6 +53,7 @@ async def _serialize_nics(
             await db.execute(select(Device.id, Device.hostname, Device.group_id).where(Device.id.in_(dev_ids)))
         ).all()
     }
+    _, dev_cluster_map = await load_device_cluster_labels(db, dev_ids)
     parent_map: dict[int, str] = {}
     if parent_ids:
         parent_map = dict(
@@ -82,6 +84,7 @@ async def _serialize_nics(
             id=r.id,
             device_id=r.device_id,
             device_hostname=dev_map.get(r.device_id, (None, None))[0],
+            device_cluster_names=dev_cluster_map.get(r.device_id, []),
             group_id=dev_map.get(r.device_id, (None, None))[1],
             parent_nic_id=r.parent_nic_id,
             parent_nic_name=parent_map.get(r.parent_nic_id) if r.parent_nic_id else None,

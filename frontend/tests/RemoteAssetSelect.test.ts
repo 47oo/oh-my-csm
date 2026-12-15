@@ -75,4 +75,42 @@ describe('remote relationship selection', () => {
     await flushPromises()
     expect(select.props('options')).toHaveLength(50)
   })
+
+  it('distinguishes identically named devices and NICs by cluster labels', async () => {
+    get.mockResolvedValueOnce({
+      data: {
+        items: [
+          { id: 1, hostname: 'worker-01', cluster_names: ['k8s-a'], env: 'prod' },
+          { id: 2, hostname: 'worker-01', cluster_names: ['k8s-b'], env: 'prod' },
+          { id: 3, hostname: 'worker-01', cluster_names: [], env: 'prod' },
+        ],
+        total: 3,
+      },
+    })
+    const devWrapper = setup({ entity: 'devices' })
+    await flushPromises()
+    expect(devWrapper.findComponent(Select).props('options')).toEqual([
+      { value: 1, label: 'worker-01 (k8s-a · prod)' },
+      { value: 2, label: 'worker-01 (k8s-b · prod)' },
+      { value: 3, label: 'worker-01 (prod)' },
+    ])
+
+    get.mockResolvedValueOnce({
+      data: {
+        items: [
+          { id: 11, name: 'eth0', device_hostname: 'worker-01', device_cluster_names: ['k8s-a'] },
+          { id: 12, name: 'eth0', device_hostname: 'worker-01', device_cluster_names: ['k8s-b'] },
+          { id: 13, name: 'eth0', device_hostname: 'worker-01', device_cluster_names: [] },
+        ],
+        total: 3,
+      },
+    })
+    const nicWrapper = setup({ entity: 'nics' })
+    await flushPromises()
+    expect(nicWrapper.findComponent(Select).props('options')).toEqual([
+      { value: 11, label: 'eth0 (worker-01 · k8s-a)' },
+      { value: 12, label: 'eth0 (worker-01 · k8s-b)' },
+      { value: 13, label: 'eth0 (worker-01)' },
+    ])
+  })
 })

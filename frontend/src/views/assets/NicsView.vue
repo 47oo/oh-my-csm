@@ -138,7 +138,16 @@ async function handleDelete(id: number) {
 }
 
 const columns: DataTableColumns<NicItem> = [
-  { title: '所属设备', key: 'device_hostname', width: 150 },
+  {
+    title: '所属设备',
+    key: 'device_hostname',
+    width: 190,
+    render: (r) =>
+      h(NSpace, { size: 'small', align: 'center', wrap: true }, () => [
+        h('span', null, r.device_hostname || '—'),
+        ...(r.device_cluster_names || []).map((c) => h(NTag, { size: 'tiny', type: 'info' }, { default: () => c })),
+      ]),
+  },
   {
     title: '网卡名称',
     key: 'name',

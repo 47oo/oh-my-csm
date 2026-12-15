@@ -24,7 +24,12 @@ from app.models.credentials import Credential
 from app.models.system import NetworkZone, OpsGroup
 from app.schemas.common import MessageResponse
 from app.schemas.m3 import RecycleBinItemOut
-from app.services.assets import format_ip_str, has_cluster_hostname_conflict, load_group_names
+from app.services.assets import (
+    format_ip_str,
+    has_cluster_hostname_conflict,
+    load_device_cluster_labels,
+    load_group_names,
+)
 from app.services.audit import record_audit
 from app.services.scope import ResolvedScope, resolve_scope
 
@@ -262,9 +267,34 @@ async def list_recycle_bin(
                 raw_items.append((etype, obj, gid))
 
     gnames = await load_group_names(db, {gid for _, _, gid in raw_items if gid is not None})
+    dev_ids_for_clusters = {
+        obj.id if etype == "device" else obj.device_id
+        for etype, obj, _ in raw_items
+        if etype in {"device", "nic"}
+    }
+    _, dev_cluster_map = await load_device_cluster_labels(db, dev_ids_for_clusters)
+    nic_dev_ids = {obj.device_id for etype, obj, _ in raw_items if etype == "nic"}
+    nic_dev_hosts = (
+        dict(
+            (await db.execute(select(Device.id, Device.hostname).where(Device.id.in_(nic_dev_ids)))).all()
+        )
+        if nic_dev_ids
+        else {}
+    )
     results: list[RecycleBinItemOut] = []
     for etype, obj, gid in raw_items:
         label, subtitle = _describe_deleted(etype, obj)
+        if etype == "device":
+            cl_labels = dev_cluster_map.get(obj.id, [])
+            if cl_labels:
+                cl_text = f"集群: {', '.join(cl_labels)}"
+                subtitle = f"{cl_text} · {subtitle}" if subtitle else cl_text
+        elif etype == "nic":
+            dhost = nic_dev_hosts.get(obj.device_id)
+            cl_labels = dev_cluster_map.get(obj.device_id, [])
+            if dhost:
+                dev_text = f"{dhost} ({', '.join(cl_labels)})" if cl_labels else dhost
+                subtitle = f"{dev_text} · {subtitle}" if subtitle else dev_text
         results.append(
             RecycleBinItemOut(
                 entity_type=etype,

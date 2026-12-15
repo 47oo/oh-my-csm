@@ -39,6 +39,7 @@ from app.services.assets import (
     format_ip_str,
     get_default_zone_id,
     get_zone_subnet_ip_map,
+    load_device_cluster_labels,
     load_entity_tags,
     load_group_names,
     load_zone_names,
@@ -88,6 +89,10 @@ async def _serialize_ips(db: AsyncSession, rows: list[IPAddress]) -> list[IpOut]
         ).all():
             nic_map[nid] = (nname, did, dhost)
 
+    _, dev_cluster_map = await load_device_cluster_labels(
+        db, {info[1] for info in nic_map.values()}
+    )
+
     vip_counts = dict(
         (
             await db.execute(
@@ -112,6 +117,7 @@ async def _serialize_ips(db: AsyncSession, rows: list[IPAddress]) -> list[IpOut]
                 nic_name=nic_info[0] if nic_info else None,
                 device_id=nic_info[1] if nic_info else None,
                 device_hostname=nic_info[2] if nic_info else None,
+                device_cluster_names=dev_cluster_map.get(nic_info[1], []) if nic_info else [],
                 group_id=r.group_id,
                 group_name=group_names.get(r.group_id) if r.group_id else None,
                 ip_address=format_ip_str(r.ip_address),

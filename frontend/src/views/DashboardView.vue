@@ -164,9 +164,16 @@ onMounted(loadSummary)
           </div>
 
           <div v-if="summary?.duplicate_hostnames?.length" class="mt-3 pt-2 border-t border-gray-100">
-            <div class="text-xs text-gray-500 mb-1.5">重名设备提醒：</div>
+            <div class="text-xs text-gray-500 mb-1.5">重名设备提醒（点击筛选查看）：</div>
             <div class="flex flex-wrap gap-1.5">
-              <n-tag v-for="d in summary.duplicate_hostnames" :key="d.hostname" size="tiny" type="warning">
+              <n-tag
+                v-for="d in summary.duplicate_hostnames"
+                :key="d.hostname"
+                size="tiny"
+                type="warning"
+                class="cursor-pointer hover:opacity-80"
+                @click="$router.push({ path: '/devices', query: { q: d.hostname } })"
+              >
                 {{ d.hostname }} × {{ d.count }}
               </n-tag>
             </div>

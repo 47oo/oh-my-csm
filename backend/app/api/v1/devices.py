@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,9 +33,11 @@ from app.schemas.assets import (
 from app.schemas.common import MessageResponse, PageResponse
 from app.schemas.system import AuditLogOut
 from app.services.assets import (
+    build_duplicate_hostname_warning,
     ensure_cluster_hostname_unique,
     format_ip_str,
     get_default_zone_id,
+    load_device_cluster_labels,
     load_entity_tags,
     load_group_names,
     load_zone_names,
@@ -63,19 +67,8 @@ async def _serialize_devices(
     zone_names = await load_zone_names(db, {r.network_zone_id for r in rows if r.network_zone_id})
     tag_map = await load_entity_tags(db, "device", ids)
 
-    # Cluster IDs & names
-    cl_rows = (
-        await db.execute(
-            select(ClusterDevice.device_id, Cluster.id, Cluster.name)
-            .join(Cluster, Cluster.id == ClusterDevice.cluster_id)
-            .where(ClusterDevice.device_id.in_(ids), Cluster.deleted_at.is_(None))
-        )
-    ).all()
-    cl_id_map: dict[int, list[int]] = {did: [] for did in ids}
-    cl_map: dict[int, list[str]] = {did: [] for did in ids}
-    for did, cid, cname in cl_rows:
-        cl_id_map.setdefault(did, []).append(cid)
-        cl_map.setdefault(did, []).append(cname)
+    # Cluster IDs & display labels (disambiguates same-name clusters by env)
+    cl_id_map, cl_map = await load_device_cluster_labels(db, ids)
 
     # NIC counts & bound IPs
     nic_rows = list(
@@ -151,10 +144,12 @@ async def _serialize_devices(
 
 async def _check_device_uniqueness_and_warnings(
     db: AsyncSession,
+    auth: AuthContext,
     *,
     hostname: str,
     asset_code: str | None,
     serial_number: str | None,
+    cluster_ids: Iterable[int],
     exclude_id: int | None = None,
 ) -> list[str]:
     if asset_code:
@@ -179,16 +174,15 @@ async def _check_device_uniqueness_and_warnings(
                 detail=f"设备序列号 SN '{serial_number}' 已被其他设备占用",
             )
 
-    warnings: list[str] = []
-    hq = select(func.count()).select_from(Device).where(
-        Device.hostname == hostname, Device.deleted_at.is_(None)
+    read_scope = await resolve_scope(db, auth, "asset:read")
+    dup_warning = await build_duplicate_hostname_warning(
+        db,
+        hostname,
+        cluster_ids,
+        scope=read_scope,
+        exclude_device_id=exclude_id,
     )
-    if exclude_id is not None:
-        hq = hq.where(Device.id != exclude_id)
-    dup_count = int((await db.execute(hq)).scalar_one())
-    if dup_count > 0:
-        warnings.append(f"存在 {dup_count} 台同名主机 '{hostname}'（允许不同集群重名，同一集群内主机名唯一）")
-    return warnings
+    return [dup_warning] if dup_warning else []
 
 
 @router.get("", response_model=PageResponse[DeviceOut])
@@ -289,9 +283,11 @@ async def create_device(
     )
     warnings = await _check_device_uniqueness_and_warnings(
         db,
+        auth,
         hostname=hostname,
         asset_code=asset_code,
         serial_number=serial_number,
+        cluster_ids=unique_cids,
     )
     await ensure_cluster_hostname_unique(db, hostname, unique_cids)
 
@@ -405,6 +401,7 @@ async def get_device_detail(
             id=n.id,
             device_id=n.device_id,
             device_hostname=device.hostname,
+            device_cluster_names=base_out.cluster_names,
             group_id=device.group_id,
             parent_nic_id=n.parent_nic_id,
             parent_nic_name=nic_name_by_id.get(n.parent_nic_id) if n.parent_nic_id else None,
@@ -549,13 +546,6 @@ async def update_device(
         if body.serial_number is not None
         else device.serial_number
     )
-    warnings = await _check_device_uniqueness_and_warnings(
-        db,
-        hostname=new_hostname,
-        asset_code=new_asset_code,
-        serial_number=new_sn,
-        exclude_id=device.id,
-    )
     current_cids = set(
         (
             await db.execute(
@@ -596,6 +586,15 @@ async def update_device(
                 "asset:write",
                 scope=write_scope,
             )
+    warnings = await _check_device_uniqueness_and_warnings(
+        db,
+        auth,
+        hostname=new_hostname,
+        asset_code=new_asset_code,
+        serial_number=new_sn,
+        cluster_ids=new_cids,
+        exclude_id=device.id,
+    )
     await ensure_cluster_hostname_unique(
         db, new_hostname, new_cids, exclude_device_id=device.id
     )

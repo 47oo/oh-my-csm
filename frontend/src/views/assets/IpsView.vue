@@ -279,10 +279,13 @@ const columns: DataTableColumns<IpItem> = [
   {
     title: '绑定设备 / 网卡',
     key: 'nic',
-    width: 190,
+    width: 230,
     render: (r) =>
       r.device_hostname
-        ? `${r.device_hostname} : ${r.nic_name}`
+        ? h(NSpace, { size: 'small', align: 'center', wrap: true }, () => [
+            h('span', null, `${r.device_hostname} : ${r.nic_name}`),
+            ...(r.device_cluster_names || []).map((c) => h(NTag, { size: 'tiny', type: 'info' }, { default: () => c })),
+          ])
         : r.vip_binding_count > 0
           ? `VIP 绑定 (${r.vip_binding_count})`
           : '未绑定网卡',

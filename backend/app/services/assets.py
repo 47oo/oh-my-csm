@@ -9,12 +9,13 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException, status
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.permissions import AuthContext
 from app.models.assets import NIC, Cluster, ClusterDevice, Device, IPAddress, Subnet
 from app.models.system import EntityTag, NetworkZone, OpsGroup, Tag
+from app.services.scope import ResolvedScope, apply_scope_filter
 
 MAC_RE = re.compile(r"^([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}$")
 MAX_MATRIX_HOSTS = 4096  # <= /20 for IPv4
@@ -357,3 +358,182 @@ async def ensure_cluster_hostname_unique(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"目标集群中已存在同名设备 '{hostname.strip()}'（同一集群内主机名必须唯一）",
         )
+
+
+async def load_device_cluster_labels(
+    db: AsyncSession,
+    device_ids: Iterable[int],
+) -> tuple[dict[int, list[int]], dict[int, list[str]]]:
+    """Load active cluster IDs and display labels for devices, disambiguating same-name clusters by env."""
+    ids = sorted({int(did) for did in device_ids if did is not None})
+    if not ids:
+        return {}, {}
+    rows = (
+        await db.execute(
+            select(ClusterDevice.device_id, Cluster.id, Cluster.name, Cluster.env)
+            .join(Cluster, Cluster.id == ClusterDevice.cluster_id)
+            .where(ClusterDevice.device_id.in_(ids), Cluster.deleted_at.is_(None))
+            .order_by(Cluster.name.asc(), Cluster.env.asc().nullsfirst(), Cluster.id.asc())
+        )
+    ).all()
+    if not rows:
+        return {did: [] for did in ids}, {did: [] for did in ids}
+
+    names = {cname for _, _, cname, _ in rows}
+    ambiguous_names = set(
+        (
+            await db.execute(
+                select(Cluster.name)
+                .where(Cluster.deleted_at.is_(None), Cluster.name.in_(names))
+                .group_by(Cluster.name)
+                .having(func.count() > 1)
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    cl_id_map: dict[int, list[int]] = {did: [] for did in ids}
+    cl_label_map: dict[int, list[str]] = {did: [] for did in ids}
+    for did, cid, cname, cenv in rows:
+        cl_id_map.setdefault(did, []).append(cid)
+        label = f"{cname} ({cenv or '未设置环境'})" if cname in ambiguous_names else cname
+        cl_label_map.setdefault(did, []).append(label)
+    return cl_id_map, cl_label_map
+
+
+async def find_duplicate_hostname_alerts(
+    db: AsyncSession,
+    scope: ResolvedScope,
+    *,
+    limit: int = 10,
+) -> list[tuple[str, int]]:
+    """Return duplicate hostnames within read scope.
+
+    Same hostname across disjoint active clusters is NOT a duplicate.
+    A hostname is flagged when >= 2 readable active devices share it AND either:
+    - at least one of them is not bound to any active cluster (unclustered), or
+    - two of them share an active cluster (e.g. historical dirty data).
+    Count reports the total readable active devices with that hostname.
+    """
+    dev_scoped = apply_scope_filter(
+        select(Device.id, Device.hostname).where(Device.deleted_at.is_(None)),
+        Device,
+        "device",
+        scope,
+    ).subquery()
+
+    dup_hostnames_subq = (
+        select(dev_scoped.c.hostname)
+        .group_by(dev_scoped.c.hostname)
+        .having(func.count() > 1)
+        .subquery()
+    )
+    candidate_rows = (
+        await db.execute(
+            select(dev_scoped.c.id, dev_scoped.c.hostname).where(
+                dev_scoped.c.hostname.in_(select(dup_hostnames_subq.c.hostname))
+            )
+        )
+    ).all()
+    if not candidate_rows:
+        return []
+
+    cand_ids = [did for did, _ in candidate_rows]
+    link_rows = (
+        await db.execute(
+            select(ClusterDevice.device_id, ClusterDevice.cluster_id)
+            .join(Cluster, Cluster.id == ClusterDevice.cluster_id)
+            .where(
+                ClusterDevice.device_id.in_(cand_ids),
+                Cluster.deleted_at.is_(None),
+            )
+        )
+    ).all()
+    clusters_by_dev: dict[int, set[int]] = {}
+    for did, cid in link_rows:
+        clusters_by_dev.setdefault(did, set()).add(cid)
+
+    devices_by_host: dict[str, list[int]] = {}
+    for did, host in candidate_rows:
+        devices_by_host.setdefault(host, []).append(did)
+
+    alerts: list[tuple[str, int]] = []
+    for host, dev_ids in devices_by_host.items():
+        if len(dev_ids) < 2:
+            continue
+        has_unclustered = False
+        has_shared_cluster = False
+        seen_clusters: set[int] = set()
+        for did in dev_ids:
+            cids = clusters_by_dev.get(did, set())
+            if not cids:
+                has_unclustered = True
+            elif seen_clusters & cids:
+                has_shared_cluster = True
+            seen_clusters.update(cids)
+        if has_unclustered or has_shared_cluster:
+            alerts.append((host, len(dev_ids)))
+
+    alerts.sort(key=lambda item: (-item[1], item[0]))
+    return alerts[:limit]
+
+
+async def build_duplicate_hostname_warning(
+    db: AsyncSession,
+    hostname: str,
+    target_cluster_ids: Iterable[int],
+    *,
+    scope: ResolvedScope,
+    exclude_device_id: int | None = None,
+) -> str | None:
+    """Return a non-blocking duplicate warning only under the cluster-scoped duplicate rule.
+
+    - Same hostname in disjoint active clusters -> None (not a duplicate).
+    - Target device is unclustered and any readable same-hostname device exists -> warn.
+    - Target device is clustered and any readable unclustered same-hostname device exists -> warn.
+    """
+    host = hostname.strip()
+    if not host:
+        return None
+    target_cids = {int(cid) for cid in target_cluster_ids if cid is not None}
+
+    stmt = apply_scope_filter(
+        select(Device.id).where(Device.hostname == host, Device.deleted_at.is_(None)),
+        Device,
+        "device",
+        scope,
+    )
+    if exclude_device_id is not None:
+        stmt = stmt.where(Device.id != exclude_device_id)
+    other_ids = list((await db.execute(stmt)).scalars().all())
+    if not other_ids:
+        return None
+
+    if not target_cids:
+        return (
+            f"当前设备未关联集群，且已存在 {len(other_ids)} 台同名主机 '{host}'，"
+            "建议绑定所属集群以区分（不同集群同名不算重名）"
+        )
+
+    link_rows = (
+        await db.execute(
+            select(ClusterDevice.device_id, ClusterDevice.cluster_id)
+            .join(Cluster, Cluster.id == ClusterDevice.cluster_id)
+            .where(
+                ClusterDevice.device_id.in_(other_ids),
+                Cluster.deleted_at.is_(None),
+            )
+        )
+    ).all()
+    other_clusters: dict[int, set[int]] = {}
+    for did, cid in link_rows:
+        other_clusters.setdefault(did, set()).add(cid)
+
+    unclustered_cnt = sum(1 for did in other_ids if not other_clusters.get(did))
+    if unclustered_cnt > 0:
+        return (
+            f"存在 {unclustered_cnt} 台未关联集群的同名主机 '{host}'，"
+            "建议为游离设备绑定所属集群以消除重名提醒"
+        )
+    return None
