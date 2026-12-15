@@ -1,3 +1,4 @@
+import type { RiskCounts, RiskFlag } from '@/utils/mappingRisks'
 import api from './client'
 import type { AuditLogItem, PageResponse } from './system'
 
@@ -7,7 +8,16 @@ export interface TagBrief {
   color: string | null
 }
 
-export type AssetEntityType = 'cluster' | 'device' | 'nic' | 'subnet' | 'ip' | 'service' | 'url'
+export type AssetEntityType =
+  | 'cluster'
+  | 'device'
+  | 'nic'
+  | 'subnet'
+  | 'ip'
+  | 'service'
+  | 'url'
+  | 'port_mapping'
+  | 'whitelist_group'
 
 export interface RelatedEntityCard {
   entity_type: AssetEntityType
@@ -321,6 +331,130 @@ export interface UrlDetail extends UrlItem {
   devices: RelatedEntityCard[]
   nics: RelatedEntityCard[]
   ips: RelatedEntityCard[]
+  port_mappings?: RelatedEntityCard[]
+  recent_audits: AuditLogItem[]
+}
+
+export interface WhitelistEntryInput {
+  source_cidr: string
+  label?: string | null
+  is_enabled?: boolean
+  ticket_no?: string | null
+  expires_at?: string | null
+  description?: string | null
+}
+
+export interface WhitelistEntryItem {
+  id: number
+  source_cidr: string
+  display_cidr: string
+  label: string | null
+  is_enabled: boolean
+  ticket_no: string | null
+  expires_at: string | null
+  is_expired: boolean
+  is_expiring_soon: boolean
+  is_wildcard_any: boolean
+  description: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface EffectiveWhitelistEntryItem extends Omit<WhitelistEntryItem, 'created_at' | 'updated_at'> {
+  origin_type: 'direct' | 'group'
+  origin_group_id: number | null
+  origin_group_name: string | null
+}
+
+export interface WhitelistGroupBrief {
+  is_restricted: boolean
+  id: number
+  name: string
+  code: string | null
+  group_id: number | null
+  group_name: string | null
+  is_public: boolean
+  entry_count: number
+  active_entry_count: number
+}
+
+export interface WhitelistGroupItem {
+  id: number
+  group_id: number | null
+  group_name: string | null
+  is_public: boolean
+  name: string
+  code: string | null
+  owner: string | null
+  description: string | null
+  extra_attrs: Record<string, unknown>
+  entry_count: number
+  active_entry_count: number
+  mapping_count: number
+  has_wildcard_any: boolean
+  expired_entry_count: number
+  expiring_soon_entry_count: number
+  entries: WhitelistEntryItem[]
+  created_at: string
+  updated_at: string
+}
+
+export interface WhitelistGroupDetail extends WhitelistGroupItem {
+  related_mappings: RelatedEntityCard[]
+  recent_audits: AuditLogItem[]
+}
+
+export interface PortMappingItem {
+  id: number
+  group_id: number | null
+  group_name: string | null
+  name: string
+  env: string | null
+  status: string
+  access_policy: 'whitelist_only' | 'public_open'
+  gateway_device_id: number | null
+  gateway_device_hostname: string | null
+  gateway_name: string | null
+  public_ip_id: number | null
+  public_ip_text: string | null
+  public_endpoint: string
+  protocol: 'tcp' | 'udp' | 'tcp_udp'
+  public_port_start: number
+  public_port_end: number
+  public_port_display: string
+  private_ip_id: number | null
+  private_ip_text: string | null
+  private_endpoint: string
+  private_port_start: number
+  private_port_end: number
+  private_port_display: string
+  private_device_id: number | null
+  private_device_hostname: string | null
+  private_cluster_id: number | null
+  private_cluster_name: string | null
+  service_id: number | null
+  service_name: string | null
+  owner: string | null
+  ticket_no: string | null
+  expires_at: string | null
+  is_expired: boolean
+  is_expiring_soon: boolean
+  description: string | null
+  extra_attrs: Record<string, unknown>
+  tags: TagBrief[]
+  whitelist_groups: WhitelistGroupBrief[]
+  whitelist_entries: WhitelistEntryItem[]
+  direct_whitelist_count: number
+  effective_whitelist_count: number
+  risk_flags: RiskFlag[]
+  matched_whitelist_cidrs: string[]
+  created_at: string
+  updated_at: string
+}
+
+export interface PortMappingDetail extends PortMappingItem {
+  effective_whitelist: EffectiveWhitelistEntryItem[]
+  related_cards: RelatedEntityCard[]
   recent_audits: AuditLogItem[]
 }
 
@@ -400,4 +534,25 @@ export const urlApi = {
   create: (payload: Record<string, unknown>) => api.post<UrlItem>('/urls', payload),
   update: (id: number, payload: Record<string, unknown>) => api.put<UrlItem>(`/urls/${id}`, payload),
   remove: (id: number) => api.delete(`/urls/${id}`),
+}
+
+export const portMappingApi = {
+  list: (params?: Record<string, unknown>) =>
+    api.get<PageResponse<PortMappingItem> & { risk_counts: RiskCounts }>('/port-mappings', { params }),
+  detail: (id: number) => api.get<PortMappingDetail>(`/port-mappings/${id}`),
+  create: (payload: Record<string, unknown>) => api.post<PortMappingItem>('/port-mappings', payload),
+  update: (id: number, payload: Record<string, unknown>) =>
+    api.put<PortMappingItem>(`/port-mappings/${id}`, payload),
+  remove: (id: number) => api.delete(`/port-mappings/${id}`),
+}
+
+export const whitelistGroupApi = {
+  list: (params?: Record<string, unknown>) =>
+    api.get<PageResponse<WhitelistGroupItem> & { risk_counts: RiskCounts }>('/whitelist-groups', { params }),
+  detail: (id: number) => api.get<WhitelistGroupDetail>(`/whitelist-groups/${id}`),
+  create: (payload: Record<string, unknown>) =>
+    api.post<WhitelistGroupItem>('/whitelist-groups', payload),
+  update: (id: number, payload: Record<string, unknown>) =>
+    api.put<WhitelistGroupItem>(`/whitelist-groups/${id}`, payload),
+  remove: (id: number) => api.delete(`/whitelist-groups/${id}`),
 }

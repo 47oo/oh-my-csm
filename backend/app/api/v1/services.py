@@ -39,6 +39,7 @@ from app.services.assets import (
     sync_entity_tags,
 )
 from app.services.audit import record_audit
+from app.services.port_mappings import build_related_port_mapping_cards
 from app.services.scope import (
     ResolvedScope,
     apply_scope_filter,
@@ -447,6 +448,8 @@ async def get_service_detail(
         .all()
     )
 
+    pm_cards = await build_related_port_mapping_cards(db, scope, service_id=svc.id)
+
     return ServiceDetailOut(
         **base_out.model_dump(),
         endpoints=ep_outs,
@@ -454,6 +457,7 @@ async def get_service_detail(
         clusters=cluster_cards,
         devices=device_cards,
         ips=ip_cards,
+        port_mappings=pm_cards,
         recent_audits=[AuditLogOut.model_validate(a) for a in audits],
     )
 

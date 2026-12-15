@@ -19,7 +19,17 @@ class TagBrief(BaseModel):
 class RelatedEntityCard(BaseModel):
     """Unified card for panoramic upstream/downstream drawer with cross-group redaction support."""
 
-    entity_type: Literal["cluster", "device", "nic", "subnet", "ip", "service", "url"]
+    entity_type: Literal[
+        "cluster",
+        "device",
+        "nic",
+        "subnet",
+        "ip",
+        "service",
+        "url",
+        "port_mapping",
+        "whitelist_group",
+    ]
     id: int
     title: str
     subtitle: str | None = None
@@ -190,6 +200,7 @@ class ClusterDetailOut(ClusterOut):
     devices: list[RelatedEntityCard] = Field(default_factory=list)
     vips: list[RelatedEntityCard] = Field(default_factory=list)
     services: list[RelatedEntityCard] = Field(default_factory=list)
+    port_mappings: list[RelatedEntityCard] = Field(default_factory=list)
     recent_audits: list[AuditLogOut] = Field(default_factory=list)
 
 
@@ -269,6 +280,7 @@ class DeviceDetailOut(DeviceOut):
     nics: list[NicOut] = Field(default_factory=list)
     ips: list[RelatedEntityCard] = Field(default_factory=list)
     services: list[RelatedEntityCard] = Field(default_factory=list)
+    port_mappings: list[RelatedEntityCard] = Field(default_factory=list)
     recent_audits: list[AuditLogOut] = Field(default_factory=list)
 
 
@@ -426,6 +438,7 @@ class IpDetailOut(IpOut):
     vip_bindings: list[VipBindingOut] = Field(default_factory=list)
     services: list[RelatedEntityCard] = Field(default_factory=list)
     urls: list[RelatedEntityCard] = Field(default_factory=list)
+    port_mappings: list[RelatedEntityCard] = Field(default_factory=list)
     recent_audits: list[AuditLogOut] = Field(default_factory=list)
 
 
@@ -530,6 +543,7 @@ class ServiceDetailOut(ServiceOut):
     clusters: list[RelatedEntityCard] = Field(default_factory=list)
     devices: list[RelatedEntityCard] = Field(default_factory=list)
     ips: list[RelatedEntityCard] = Field(default_factory=list)
+    port_mappings: list[RelatedEntityCard] = Field(default_factory=list)
     recent_audits: list[AuditLogOut] = Field(default_factory=list)
 
 
@@ -603,4 +617,5 @@ class UrlDetailOut(UrlOut):
     devices: list[RelatedEntityCard] = Field(default_factory=list)
     nics: list[RelatedEntityCard] = Field(default_factory=list)
     ips: list[RelatedEntityCard] = Field(default_factory=list)
+    port_mappings: list[RelatedEntityCard] = Field(default_factory=list)
     recent_audits: list[AuditLogOut] = Field(default_factory=list)

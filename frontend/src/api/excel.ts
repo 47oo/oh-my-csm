@@ -125,7 +125,7 @@ export const excelApi = {
   },
   exportWorkbook: async (payload: { mode: ImportMode; group_id: number | null; env: string | null }) => {
     const res = await api.post('/excel/export', payload, { responseType: 'blob' })
-    const fname = payload.mode === 'multi_sheet' ? 'oh-my-csm-全量台账-6Sheet.xlsx' : 'oh-my-csm-台账宽表.xlsx'
+    const fname = payload.mode === 'multi_sheet' ? 'oh-my-csm-全量台账-8Sheet.xlsx' : 'oh-my-csm-台账宽表.xlsx'
     triggerBlobDownload(res.data, fname)
   },
 }

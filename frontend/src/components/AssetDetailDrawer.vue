@@ -1,16 +1,21 @@
 <script setup lang="ts">
 import { computed, onUnmounted, reactive, ref, watch } from 'vue'
+import { riskLabelMap as riskFlagLabels, type RiskFlag } from '@/utils/mappingRisks'
 import { useMessage } from 'naive-ui'
 import {
   clusterApi,
   deviceApi,
   ipApi,
   nicApi,
+  portMappingApi,
   resolveRelatedCardCopyText,
   serviceApi,
   urlApi,
+  whitelistGroupApi,
   type AssetEntityType,
   type RelatedEntityCard,
+  type EffectiveWhitelistEntryItem,
+  type WhitelistEntryItem,
 } from '@/api/assets'
 import { credentialApi, type CredentialItem } from '@/api/m3'
 import { extractErrorMessage } from '@/api/client'
@@ -52,7 +57,14 @@ const revealedMap = ref<Record<number, RevealedCredential>>({})
 const secretDialogCredId = ref<number | null>(null)
 let maskTimer: ReturnType<typeof setTimeout> | null = null
 
-const CREDENTIAL_SUPPORTED: Set<AssetEntityType> = new Set(['cluster', 'device', 'nic', 'service', 'url'])
+const CREDENTIAL_SUPPORTED: Set<AssetEntityType> = new Set([
+  'cluster',
+  'device',
+  'nic',
+  'service',
+  'url',
+  'port_mapping',
+])
 
 const typeLabels: Record<AssetEntityType, string> = {
   cluster: '集群',
@@ -62,6 +74,8 @@ const typeLabels: Record<AssetEntityType, string> = {
   ip: 'IP 地址',
   service: '服务',
   url: 'URL 入口',
+  port_mapping: '端口映射',
+  whitelist_group: '白名单地址组',
 }
 
 function closeSecretDialog() {
@@ -144,6 +158,8 @@ async function fetchDetail(type: AssetEntityType, id: number) {
     else if (type === 'ip') detail.value = (await ipApi.detail(id)).data
     else if (type === 'service') detail.value = (await serviceApi.detail(id)).data
     else if (type === 'url') detail.value = (await urlApi.detail(id)).data
+    else if (type === 'port_mapping') detail.value = (await portMappingApi.detail(id)).data
+    else if (type === 'whitelist_group') detail.value = (await whitelistGroupApi.detail(id)).data
     await fetchCredentials(type, id)
   } catch (err) {
     message.error(extractErrorMessage(err, '加载资产详情失败'))
@@ -275,12 +291,14 @@ const relationSections = computed<Array<{ title: string; cards: RelatedEntityCar
   if (t === 'url') {
     if (d.entry_ip) sections.push({ title: '入口 IP', cards: [d.entry_ip] })
     if (d.service) sections.push({ title: '关联服务', cards: [d.service] })
+    if (d.port_mappings?.length) sections.push({ title: '关联端口映射', cards: d.port_mappings })
     if (d.clusters?.length) sections.push({ title: '承载集群', cards: d.clusters })
     if (d.devices?.length) sections.push({ title: '承载设备', cards: d.devices })
     if (d.nics?.length) sections.push({ title: '承载网卡', cards: d.nics })
     if (d.ips?.length) sections.push({ title: '关联 IP', cards: d.ips })
   } else if (t === 'service') {
     if (d.urls?.length) sections.push({ title: '暴露 URL 入口', cards: d.urls })
+    if (d.port_mappings?.length) sections.push({ title: '公网端口映射', cards: d.port_mappings })
     if (d.clusters?.length) sections.push({ title: '部署集群', cards: d.clusters })
     if (d.devices?.length) sections.push({ title: '部署设备', cards: d.devices })
     if (d.ips?.length) sections.push({ title: '监听 IP', cards: d.ips })
@@ -290,6 +308,7 @@ const relationSections = computed<Array<{ title: string; cards: RelatedEntityCar
     if (d.nic) sections.push({ title: '绑定网卡', cards: [d.nic] })
     if (d.services?.length) sections.push({ title: '运行服务与端口', cards: d.services })
     if (d.urls?.length) sections.push({ title: '引用此 IP 的 URL', cards: d.urls })
+    if (d.port_mappings?.length) sections.push({ title: '关联端口映射', cards: d.port_mappings })
   } else if (t === 'nic') {
     if (d.device) sections.push({ title: '所属设备', cards: [d.device] })
     if (d.parent_nic) sections.push({ title: '上级 Bond 聚合口', cards: [d.parent_nic] })
@@ -300,10 +319,18 @@ const relationSections = computed<Array<{ title: string; cards: RelatedEntityCar
     if (d.clusters?.length) sections.push({ title: '所属集群', cards: d.clusters })
     if (d.ips?.length) sections.push({ title: '已绑定 IP', cards: d.ips })
     if (d.services?.length) sections.push({ title: '运行服务', cards: d.services })
+    if (d.port_mappings?.length) sections.push({ title: '关联端口映射', cards: d.port_mappings })
   } else if (t === 'cluster') {
     if (d.devices?.length) sections.push({ title: '成员设备', cards: d.devices })
     if (d.vips?.length) sections.push({ title: '集群 VIP', cards: d.vips })
     if (d.services?.length) sections.push({ title: '承载服务', cards: d.services })
+    if (d.port_mappings?.length) sections.push({ title: '公网端口映射', cards: d.port_mappings })
+  } else if (t === 'port_mapping') {
+    if (d.related_cards?.length) sections.push({ title: '关联上下游资产', cards: d.related_cards })
+  } else if (t === 'whitelist_group') {
+    if (d.related_mappings?.length) {
+      sections.push({ title: '引用此组的端口映射', cards: d.related_mappings })
+    }
   }
   return sections
 })
@@ -346,7 +373,100 @@ const audits = computed<AuditLogItem[]>(() => detail.value?.recent_audits || [])
                 <code>{{ detail.mac_address }}</code>
                 <n-button size="tiny" quaternary @click="copy(detail.mac_address)">复制</n-button>
               </div>
+              <div v-if="currentTarget?.type === 'port_mapping'" class="space-y-1.5 pt-1">
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="text-gray-500">公网入口:</span>
+                  <code class="font-semibold text-blue-700">{{ detail.public_endpoint }}</code>
+                  <n-tag size="tiny" type="info">{{ String(detail.protocol || '').toUpperCase() }}</n-tag>
+                  <n-button size="tiny" quaternary @click="copy(detail.public_endpoint)">复制</n-button>
+                </div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="text-gray-500">私网目标:</span>
+                  <code class="font-semibold text-emerald-700">{{ detail.private_endpoint }}</code>
+                  <n-tag size="tiny" :type="detail.access_policy === 'public_open' ? 'warning' : 'success'">
+                    {{ detail.access_policy === 'public_open' ? '公网全放行' : '仅白名单放行' }}
+                  </n-tag>
+                </div>
+                <div class="flex flex-wrap gap-3 text-xs text-gray-600">
+                  <span v-if="detail.gateway_device_hostname || detail.gateway_name">
+                    边界网关: {{ detail.gateway_device_hostname || detail.gateway_name }}
+                  </span>
+                  <span v-if="detail.owner">责任人: {{ detail.owner }}</span>
+                  <span v-if="detail.ticket_no">工单号: {{ detail.ticket_no }}</span>
+                  <span v-if="detail.expires_at">到期时间: {{ new Date(detail.expires_at).toLocaleDateString() }}</span>
+                </div>
+                <div v-if="detail.risk_flags?.length" class="flex flex-wrap gap-1 pt-1">
+                  <n-tag
+                    v-for="rf in (detail.risk_flags as RiskFlag[])"
+                    :key="rf"
+                    size="tiny"
+                    :type="riskFlagLabels[rf]?.type || 'warning'"
+                  >
+                    {{ riskFlagLabels[rf]?.label || rf }}
+                  </n-tag>
+                </div>
+              </div>
               <div v-if="detail.description" class="text-gray-600 text-xs">{{ detail.description }}</div>
+            </div>
+
+            <div v-if="currentTarget?.type === 'port_mapping'" class="mb-4">
+              <div class="flex items-center justify-between mb-2">
+                <span class="text-xs font-semibold text-gray-500">
+                  可见白名单来源（生效 {{ detail.effective_whitelist_count || 0 }} / 共 {{ detail.effective_whitelist?.length || 0 }} 条）
+                </span>
+                <div v-if="detail.whitelist_groups?.length" class="flex flex-wrap gap-1">
+                  <n-tag
+                    v-for="wg in detail.whitelist_groups"
+                    :key="wg.id"
+                    size="tiny"
+                    type="info"
+                    :class="wg.is_restricted ? 'cursor-default' : 'cursor-pointer'"
+                    @click="!wg.is_restricted && navigateToCard({ entity_type: 'whitelist_group', id: wg.id, title: wg.name, subtitle: null, status: 'active', group_name: wg.group_name, role: null, extra_badge: null, is_cross_group_summary: false })"
+                  >
+                    组: {{ wg.name }}
+                  </n-tag>
+                </div>
+              </div>
+              <n-data-table
+                v-if="detail.effective_whitelist?.length"
+                size="small"
+                :data="detail.effective_whitelist"
+                :columns="[
+                  { title: '源 IP / CIDR', key: 'display_cidr', width: 155 },
+                  { title: '来源说明', key: 'label', ellipsis: { tooltip: true }, render: (r: EffectiveWhitelistEntryItem) => r.label || '—' },
+                  { title: '归属', key: 'origin_type', width: 115, render: (r: EffectiveWhitelistEntryItem) => (r.origin_type === 'group' ? `组: ${r.origin_group_name}` : '独立条目') },
+                  {
+                    title: '状态',
+                    key: 'status',
+                    width: 95,
+                    render: (r: EffectiveWhitelistEntryItem) => (!r.is_enabled ? '已停用' : r.is_expired ? '已过期' : r.is_wildcard_any ? '全放行!' : r.is_expiring_soon ? '即将到期' : '生效中'),
+                  },
+                ]"
+              />
+              <n-empty v-else description="暂无可见的白名单来源条目" size="small" />
+            </div>
+
+            <div v-if="currentTarget?.type === 'whitelist_group'" class="mb-4">
+              <div class="text-xs font-semibold text-gray-500 mb-2">
+                地址组成员条目（生效 {{ detail.active_entry_count || 0 }} / 共 {{ detail.entry_count || 0 }} 条）
+              </div>
+              <n-data-table
+                v-if="detail.entries?.length"
+                size="small"
+                :data="detail.entries"
+                :columns="[
+                  { title: '源 IP / CIDR', key: 'display_cidr', width: 160 },
+                  { title: '来源说明', key: 'label', ellipsis: { tooltip: true }, render: (r: WhitelistEntryItem) => r.label || '—' },
+                  { title: '工单号', key: 'ticket_no', width: 110, render: (r: WhitelistEntryItem) => r.ticket_no || '—' },
+                  {
+                    title: '状态',
+                    key: 'status',
+                    width: 90,
+                    render: (r: WhitelistEntryItem) => (!r.is_enabled ? '已停用' : r.is_expired ? '已过期' : r.is_wildcard_any ? '全放行!' : '生效中'),
+                  },
+                ]"
+              />
+              <n-empty v-else description="该地址组暂无条目" size="small" />
             </div>
 
             <div v-if="currentTarget?.type === 'device' && detail.nics?.length" class="mb-4">

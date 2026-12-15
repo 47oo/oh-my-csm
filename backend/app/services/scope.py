@@ -22,6 +22,7 @@ from app.models.assets import (
     UrlEntry,
 )
 from app.models.audit import AuditLog
+from app.models.port_mappings import PortMapping
 
 
 @dataclass
@@ -39,6 +40,7 @@ class ResolvedScope:
     service_ids: set[int] = field(default_factory=set)
     url_ids: set[int] = field(default_factory=set)
     subnet_ids: set[int] = field(default_factory=set)
+    port_mapping_ids: set[int] = field(default_factory=set)
 
     def entity_id_sets(self) -> dict[str, set[int]]:
         return {
@@ -49,6 +51,7 @@ class ResolvedScope:
             "service": self.service_ids,
             "url": self.url_ids,
             "subnet": self.subnet_ids,
+            "port_mapping": self.port_mapping_ids,
         }
 
     def allows(self, entity_type: str, entity_id: int, group_id: int | None) -> bool:
@@ -179,7 +182,25 @@ async def resolve_scope(
             url_stmt = url_stmt.where(UrlEntry.deleted_at.is_(None))
         url_ids = set((await db.execute(url_stmt)).scalars().all())
 
-    # 5. Subnets containing any penetrated IPs (read/export/audit only — never grant write/delete on shared subnets!)
+    # 5. PortMappings linked to penetrated clusters/devices/IPs/services
+    port_mapping_ids: set[int] = set()
+    pm_conds: list[Any] = [PortMapping.private_cluster_id.in_(cluster_ids)]
+    if device_ids:
+        pm_conds.append(PortMapping.private_device_id.in_(device_ids))
+        if permission in READ_ONLY_PENETRATION_PERMS:
+            pm_conds.append(PortMapping.gateway_device_id.in_(device_ids))
+    if ip_ids:
+        pm_conds.append(PortMapping.private_ip_id.in_(ip_ids))
+        if permission in READ_ONLY_PENETRATION_PERMS:
+            pm_conds.append(PortMapping.public_ip_id.in_(ip_ids))
+    if service_ids:
+        pm_conds.append(PortMapping.service_id.in_(service_ids))
+    pm_stmt = select(PortMapping.id).where(or_(*pm_conds))
+    if not include_deleted:
+        pm_stmt = pm_stmt.where(PortMapping.deleted_at.is_(None))
+    port_mapping_ids = set((await db.execute(pm_stmt)).scalars().all())
+
+    # 6. Subnets containing any penetrated IPs (read/export/audit only — never grant write/delete on shared subnets!)
     subnet_ids: set[int] = set()
     if ip_ids and permission in READ_ONLY_PENETRATION_PERMS:
         sub_stmt = (
@@ -203,6 +224,7 @@ async def resolve_scope(
         service_ids=service_ids,
         url_ids=url_ids,
         subnet_ids=subnet_ids,
+        port_mapping_ids=port_mapping_ids,
     )
 
 

@@ -23,6 +23,7 @@ from app.models.assets import (
     Subnet,
     UrlEntry,
 )
+from app.models.port_mappings import PortMapping
 from app.models.system import EntityTag, OpsGroup, Tag
 from app.schemas.m3 import (
     BatchEntity,
@@ -44,6 +45,7 @@ ENTITY_META: dict[str, tuple[type, str]] = {
     "ips": (IPAddress, "ip"),
     "services": (Service, "service"),
     "urls": (UrlEntry, "url"),
+    "port_mappings": (PortMapping, "port_mapping"),
 }
 
 

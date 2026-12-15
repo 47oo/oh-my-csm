@@ -1,8 +1,9 @@
-"""Excel bidirectional import/export engine: 6-sheet standard template, wide-table column mapping, Dry-run, and error report."""
+"""Excel bidirectional import/export engine: 8-sheet standard template, wide-table column mapping, Dry-run, and error report."""
 
 from __future__ import annotations
 
 import io
+import ipaddress
 import re
 import uuid
 from datetime import datetime
@@ -12,7 +13,7 @@ from typing import Any
 from fastapi import HTTPException, status
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill
-from sqlalchemy import or_, select
+from sqlalchemy import delete, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,6 +30,12 @@ from app.models.assets import (
     UrlEntry,
 )
 from app.models.audit import ImportBatch
+from app.models.port_mappings import (
+    PortMapping,
+    PortMappingWhitelistGroup,
+    WhitelistEntry,
+    WhitelistGroup,
+)
 from app.models.system import NetworkZone, OpsGroup
 from app.schemas.excel import (
     ExcelCommitOut,
@@ -55,6 +62,22 @@ from app.services.assets import (
     validate_nic_parent,
 )
 from app.services.audit import record_audit
+from app.services.port_mappings import (
+    PortRange,
+    apply_whitelist_group_read_filter,
+    ensure_port_mapping_no_conflict,
+    ensure_utc,
+    format_display_cidr,
+    format_endpoint,
+    format_port_range,
+    normalize_access_policy,
+    normalize_endpoint_addr,
+    normalize_protocol,
+    normalize_source_cidr,
+    parse_port_spec,
+    require_whitelist_group_write_permission,
+    validate_port_pair,
+)
 from app.services.scope import apply_scope_filter, resolve_scope
 
 UPLOAD_STAGING_DIR = Path("/tmp/oh_my_csm_uploads")
@@ -183,6 +206,76 @@ SHEET_DEFINITIONS: list[tuple[str, list[tuple[str, str]], list[Any]]] = [
             ("cluster_names", "关联服务集群(逗号分隔)"),
         ],
         ["订单生产入口", "https://order.example.com/api", "external", "order-api", "10.20.1.10", "prod", "in_use", "2027-06-30", "", "", "生产核心K8s"],
+    ),
+    (
+        "07_端口映射",
+        [
+            ("name", "映射名称*"),
+            ("public_ip", "公网IP或域名*"),
+            ("protocol", "协议(tcp/udp/tcp_udp)*"),
+            ("public_port", "公网端口或端口段*"),
+            ("private_ip", "私网IP或地址"),
+            ("private_port", "私网端口或端口段(空同公网)"),
+            ("access_policy", "访问策略(whitelist_only/public_open)"),
+            ("whitelist_groups", "引用白名单地址组(逗号分隔)"),
+            ("gateway_name", "边界网关/设备"),
+            ("private_cluster_name", "目标集群名"),
+            ("private_device_hostname", "目标设备主机名"),
+            ("service_name", "目标服务名"),
+            ("env", "环境"),
+            ("status", "状态"),
+            ("owner", "负责人"),
+            ("ticket_no", "工单号"),
+            ("expires_at", "到期日(YYYY-MM-DD)"),
+            ("group_code", "归属分组编码"),
+            ("description", "备注"),
+        ],
+        [
+            "订单网关HTTPS映射",
+            "203.0.113.10",
+            "tcp",
+            "443",
+            "10.20.1.10",
+            "8080",
+            "whitelist_only",
+            "办公出口白名单",
+            "边界防火墙-01",
+            "生产核心K8s",
+            "prod-node-01",
+            "order-api",
+            "prod",
+            "in_use",
+            "张三",
+            "CHG-2026-001",
+            "",
+            "",
+            "示例端口映射",
+        ],
+    ),
+    (
+        "08_白名单",
+        [
+            ("target_type", "归属类型(group/mapping)*"),
+            ("target_name", "白名单组名或映射名称*"),
+            ("source_cidr", "源IP或CIDR(空地址组留空)"),
+            ("label", "来源说明"),
+            ("is_enabled", "是否启用(true/false)"),
+            ("ticket_no", "工单号"),
+            ("expires_at", "到期日(YYYY-MM-DD)"),
+            ("group_code", "地址组归属分组编码(空为公共组)"),
+            ("description", "备注"),
+        ],
+        [
+            "group",
+            "办公出口白名单",
+            "198.51.100.0/24",
+            "公司总部办公出口",
+            "true",
+            "CHG-2026-001",
+            "",
+            "",
+            "示例可复用白名单地址组",
+        ],
     ),
 ]
 
@@ -573,11 +666,30 @@ def _apply_field_update(
             continue
         if (v is None or v == "") and (k in NON_NULLABLE_DEFAULTS or k in {"hostname", "name"}):
             continue
-        if getattr(obj, k) != v:
+        current = getattr(obj, k)
+        if isinstance(current, datetime) and isinstance(v, datetime) and ensure_utc(current) == ensure_utc(v):
+            continue
+        if current != v:
             setattr(obj, k, v)
             changed = True
     return changed
 
+
+PM_IMPORT_COLUMNS = {
+    "group_id": "group_code",
+    "gateway_device_id": "gateway_name",
+    "public_ip_id": "public_ip",
+    "public_ip_text": "public_ip",
+    "public_port_start": "public_port",
+    "public_port_end": "public_port",
+    "private_ip_id": "private_ip",
+    "private_ip_text": "private_ip",
+    "private_port_start": "private_port",
+    "private_port_end": "private_port",
+    "private_device_id": "private_device_hostname",
+    "private_cluster_id": "private_cluster_name",
+    "service_id": "service_name",
+}
 
 UPLOAD_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
@@ -630,7 +742,7 @@ async def run_excel_import(
     }
     default_zone_id = await get_default_zone_id(db)
 
-    # Normalize input into 6 ordered lists of (sheet, row_num, payload_dict)
+    # Normalize input into ordered lists of (sheet, row_num, payload_dict)
     stage_rows: dict[str, list[tuple[str, int, dict[str, Any]]]] = {
         "cluster": [],
         "device": [],
@@ -638,6 +750,9 @@ async def run_excel_import(
         "ip": [],
         "service": [],
         "url": [],
+        "whitelist_group_entry": [],
+        "port_mapping": [],
+        "mapping_whitelist_entry": [],
     }
 
     if req.mode == "multi_sheet":
@@ -648,11 +763,19 @@ async def run_excel_import(
             "04_IP": "ip",
             "05_服务与端点": "service",
             "06_URL": "url",
+            "07_端口映射": "port_mapping",
         }
         for sname, stage_key in sheet_to_stage.items():
             if sname in wb.sheetnames:
                 for row_num, rec in _read_sheet_dicts(wb[sname], sname):
                     stage_rows[stage_key].append((sname, row_num, rec))
+        if "08_白名单" in wb.sheetnames:
+            for row_num, rec in _read_sheet_dicts(wb["08_白名单"], "08_白名单"):
+                tt = str(rec.get("target_type") or "").strip().lower()
+                if tt in {"mapping", "port_mapping", "端口映射"}:
+                    stage_rows["mapping_whitelist_entry"].append(("08_白名单", row_num, rec))
+                else:
+                    stage_rows["whitelist_group_entry"].append(("08_白名单", row_num, rec))
     else:
         sname = req.sheet_name or wb.sheetnames[0]
         if sname not in wb.sheetnames:
@@ -1061,11 +1184,16 @@ async def run_excel_import(
                 return None
             return ip_id_cache.get((_resolve_zone(zone_code), norm))
 
-        async def _audit_if_commit(action: str, etype: str, obj_id: int, label: str, gid: int | None):
+        async def _audit_if_commit(
+            action: str, etype: str, obj_id: int, label: str, gid: int | None,
+            *, before: dict | None = None, after: dict | None = None,
+        ):
             if commit_mode and batch_obj is not None:
                 await record_audit(
                     db,
                     action=f"import_{action}",
+                    before=before,
+                    after=after,
                     target_type=etype,
                     target_id=obj_id,
                     target_label=label,
@@ -1731,6 +1859,496 @@ async def run_excel_import(
                 reason = exc.detail if isinstance(exc, HTTPException) else str(exc)
                 results.append(ExcelRowResult(sheet=sname, row_num=row_num, entity_type="url", natural_key=key, operation="error", reason=str(reason)))
 
+        async def _upsert_whitelist_entry(
+            target: WhitelistGroup | PortMapping, cidr: str, row: dict[str, str]
+        ) -> str:
+            is_group = isinstance(target, WhitelistGroup)
+            parent = "whitelist_group_id" if is_group else "port_mapping_id"
+            existing = await db.scalar(
+                select(WhitelistEntry).filter_by(**{parent: target.id}, source_cidr=cidr)
+            )
+            if existing and req.conflict_strategy == "skip":
+                return "skip"
+            values = {
+                "label": row.get("label") or None,
+                "ticket_no": row.get("ticket_no") or None,
+                "description": row.get("description") or None,
+                "expires_at": ensure_utc(_parse_date(row.get("expires_at"))),
+            }
+            if row.get("expires_at") and values["expires_at"] is None:
+                raise ValueError("白名单到期时间格式非法")
+            if row.get("is_enabled"):
+                values["is_enabled"] = _parse_bool(row["is_enabled"])
+            elif not existing or req.conflict_strategy == "overwrite":
+                values["is_enabled"] = True
+            before = None
+            if existing:
+                values = {key: value for key, value in values.items() if key in row}
+                before = {k: getattr(existing, k) for k in values}
+                if not _apply_field_update(existing, values, req.conflict_strategy):
+                    return "skip"
+                entry = existing
+            else:
+                entry = WhitelistEntry(**{parent: target.id}, source_cidr=cidr, **values)
+                db.add(entry)
+            await db.flush()
+            field = "entries" if is_group else "whitelist_entries"
+            await _audit_if_commit(
+                "update",
+                "whitelist_group" if is_group else "port_mapping",
+                target.id,
+                target.name,
+                target.group_id,
+                before={field: [{"source_cidr": cidr, **before}]} if before else None,
+                after={field: [{"source_cidr": cidr, **{k: getattr(entry, k) for k in values}}]},
+            )
+            return "update" if existing else "create"
+
+        # Stage 7: create reusable groups before importing mappings that reference them.
+        for sname, row_num, rec in stage_rows["whitelist_group_entry"]:
+            tname = str(rec.get("target_name") or "").strip()
+            raw_cidr = str(rec.get("source_cidr") or "").strip()
+            key = f"group:{tname}/{raw_cidr}"
+            row_sp = await db.begin_nested()
+            try:
+                tt = str(rec.get("target_type") or "").strip().lower()
+                if tt not in {"group", "whitelist_group", "白名单组", "地址组"}:
+                    raise ValueError(f"归属类型非法: '{tt}'（仅支持 group 或 mapping）")
+                if not tname:
+                    raise ValueError("白名单组名不能为空")
+                if not raw_cidr and any(
+                    rec.get(k)
+                    for k in ("label", "is_enabled", "expires_at", "ticket_no", "description")
+                ):
+                    raise ValueError("填写白名单条目时源 IP/CIDR 不能为空")
+                cidr = normalize_source_cidr(raw_cidr) if raw_cidr else None
+                gid = _resolve_group(str(rec.get("group_code") or "").strip())
+                require_whitelist_group_write_permission(auth, gid)
+                auth.require_group_permission("excel:import", gid)
+                wg = await db.scalar(
+                    select(WhitelistGroup).filter_by(name=tname, group_id=gid, deleted_at=None)
+                )
+                op_type = "skip"
+                if wg is None:
+                    wg = WhitelistGroup(
+                        group_id=gid, name=tname, created_by=auth.user.id, updated_by=auth.user.id
+                    )
+                    db.add(wg)
+                    await db.flush()
+                    await _audit_if_commit("create", "whitelist_group", wg.id, wg.name, gid)
+                    op_type = "create"
+                if cidr:
+                    op_type = await _upsert_whitelist_entry(wg, cidr, rec)
+                results.append(
+                    ExcelRowResult(
+                        sheet=sname,
+                        row_num=row_num,
+                        entity_type="whitelist_group",
+                        natural_key=key,
+                        operation=op_type,
+                    )
+                )
+                await row_sp.commit()
+            except (ValueError, HTTPException, SQLAlchemyError) as exc:
+                await row_sp.rollback()
+                reason = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                results.append(
+                    ExcelRowResult(
+                        sheet=sname,
+                        row_num=row_num,
+                        entity_type="whitelist_group",
+                        natural_key=key,
+                        operation="error",
+                        reason=str(reason),
+                    )
+                )
+
+        # Stage 8: Port Mappings (from 07_端口映射)
+        if stage_rows["port_mapping"]:
+            pm_read_scope = await resolve_scope(db, auth, "asset:read")
+            pm_write_scope = await resolve_scope(db, auth, "asset:write")
+            pm_import_scope = await resolve_scope(db, auth, "excel:import")
+
+        async def _linked_ip(addr: str | None) -> IPAddress | None:
+            try:
+                ipaddress.ip_address(addr)
+            except ValueError:
+                return None  # A free-text host must never be compared against PostgreSQL INET.
+            return await db.scalar(
+                apply_scope_filter(
+                    select(IPAddress).filter_by(ip_address=addr, deleted_at=None),
+                    IPAddress,
+                    "ip",
+                    pm_read_scope,
+                )
+            )
+
+        async def _linked_asset(model: Any, kind: str, ident: int | None) -> Any:
+            obj = await db.get(model, ident) if ident is not None else None
+            if obj is None or not pm_read_scope.allows(kind, obj.id, obj.group_id):
+                raise ValueError("目标资产不存在或无权限读取")
+            return obj
+
+        for sname, row_num, rec in stage_rows["port_mapping"]:
+            name = str(rec.get("name") or "").strip()
+            pub_raw = str(rec.get("public_ip") or "").strip()
+            pub_port_raw = str(rec.get("public_port") or "").strip()
+            key = f"{name} ({pub_raw}:{pub_port_raw})" if name else f"{pub_raw}:{pub_port_raw}"
+            row_sp = await db.begin_nested()
+            try:
+                if not name:
+                    raise ValueError("映射名称不能为空")
+                if not pub_raw:
+                    raise ValueError("公网IP或域名不能为空")
+                if not pub_port_raw:
+                    raise ValueError("公网端口不能为空")
+
+                pub_pair = parse_port_spec(pub_port_raw)
+                assert pub_pair is not None
+                pub_norm = normalize_endpoint_addr(pub_raw)
+                proto = normalize_protocol(rec.get("protocol"))
+                candidates = []
+                if rec.get("protocol"):
+                    candidates = list(
+                        (
+                            await db.scalars(
+                                select(PortMapping).filter_by(
+                                    deleted_at=None,
+                                    public_ip_text=pub_norm,
+                                    protocol=proto,
+                                    public_port_start=pub_pair.start,
+                                    public_port_end=pub_pair.end,
+                                )
+                            )
+                        ).all()
+                    )
+                if not candidates:
+                    candidates = list(
+                        (
+                            await db.scalars(
+                                select(PortMapping).filter_by(deleted_at=None, name=name)
+                            )
+                        ).all()
+                    )
+                if len(candidates) > 1:
+                    raise ValueError("映射名称匹配不唯一")
+                existing_pm = candidates[0] if candidates else None
+                merge = existing_pm is not None and req.conflict_strategy == "merge_non_empty"
+                if existing_pm:
+                    await _require_existing_perm(
+                        "port_mapping", existing_pm.id, existing_pm.group_id
+                    )
+                    if req.conflict_strategy == "skip":
+                        await row_sp.commit()
+                        results.append(
+                            ExcelRowResult(
+                                sheet=sname,
+                                row_num=row_num,
+                                entity_type="port_mapping",
+                                natural_key=key,
+                                operation="skip",
+                                reason="已存在",
+                            )
+                        )
+                        continue
+                    if not rec.get("protocol") and (merge or "protocol" not in rec):
+                        proto = existing_pm.protocol
+                policy = normalize_access_policy(rec.get("access_policy"))
+                priv_pair = parse_port_spec(rec.get("private_port"))
+                if not priv_pair and existing_pm and (merge or "private_port" not in rec):
+                    priv_pair = PortRange(
+                        existing_pm.private_port_start, existing_pm.private_port_end
+                    )
+                pub_pair, priv_pair = validate_port_pair(pub_pair, priv_pair)
+
+                gid = _resolve_group(str(rec.get("group_code") or "").strip())
+                env_val = str(rec.get("env") or "").strip() or None
+                status_val = str(rec.get("status") or "").strip() or "in_use"
+                owner_val = str(rec.get("owner") or "").strip() or None
+                ticket_val = str(rec.get("ticket_no") or "").strip() or None
+                exp_dt = ensure_utc(_parse_date(rec.get("expires_at")))
+                desc_val = str(rec.get("description") or "").strip() or None
+
+                if rec.get("expires_at") and exp_dt is None:
+                    raise ValueError("映射到期时间格式非法")
+                pub_ip_obj = await _linked_ip(pub_norm)
+                priv_norm = normalize_endpoint_addr(rec.get("private_ip"))
+                priv_ip_obj = await _linked_ip(priv_norm)
+                gw_name = rec.get("gateway_name") or None
+                gw_dev = None
+                if gw_name:
+                    gw_dev = await db.scalar(
+                        apply_scope_filter(
+                            select(Device).filter_by(hostname=gw_name, deleted_at=None),
+                            Device,
+                            "device",
+                            pm_read_scope,
+                        )
+                    )
+                cluster = device = service = None
+                if cl_name := rec.get("private_cluster_name"):
+                    cluster = await _linked_asset(
+                        Cluster, "cluster", await _named_id(Cluster, cl_name, env_val)
+                    )
+                if hostname := rec.get("private_device_hostname"):
+                    dev_q = apply_scope_filter(
+                        select(Device).filter_by(hostname=hostname, deleted_at=None),
+                        Device,
+                        "device",
+                        pm_read_scope,
+                    )
+                    if cluster:
+                        dev_q = dev_q.join(
+                            ClusterDevice, ClusterDevice.device_id == Device.id
+                        ).where(ClusterDevice.cluster_id == cluster.id)
+                    matches = list((await db.scalars(dev_q)).all())
+                    if len(matches) != 1:
+                        raise ValueError("目标设备不存在、无权限读取或匹配不唯一，请确认目标集群名")
+                    device = matches[0]
+                if svc_name := rec.get("service_name"):
+                    service = await _linked_asset(
+                        Service, "service", await _named_id(Service, svc_name, env_val)
+                    )
+                targets = [
+                    ("cluster", cluster),
+                    ("device", device),
+                    ("ip", priv_ip_obj),
+                    ("service", service),
+                ]
+                if not existing_pm and not (priv_norm or cluster or device or service):
+                    raise ValueError("私网IP、目标集群、目标设备、目标服务至少填写一项")
+                if existing_pm:
+                    if rec.get("group_code") and gid != existing_pm.group_id:
+                        _check_import_perm(existing_pm.group_id)
+                        _check_import_perm(gid)
+                elif gid is not None or not any(
+                    obj
+                    and pm_write_scope.allows(kind, obj.id, obj.group_id)
+                    and pm_import_scope.allows(kind, obj.id, obj.group_id)
+                    for kind, obj in targets
+                ):
+                    _check_import_perm(gid)
+
+                # Resolve linked whitelist groups
+                wg_names_raw = str(rec.get("whitelist_groups") or "").strip()
+                linked_wg_ids: list[int] | None = None
+                if wg_names_raw:
+                    linked_wg_ids = []
+                    for reference in (
+                        x.strip() for x in re.split(r"[,，;；]", wg_names_raw) if x.strip()
+                    ):
+                        code, qualified, wg_nm = reference.partition("::")
+                        if not qualified:
+                            wg_nm = reference
+                        wg_candidates = list(
+                            (
+                                await db.execute(
+                                    apply_whitelist_group_read_filter(
+                                        select(WhitelistGroup).where(
+                                            WhitelistGroup.name == wg_nm,
+                                            WhitelistGroup.deleted_at.is_(None),
+                                        ),
+                                        auth,
+                                    )
+                                )
+                            )
+                            .scalars()
+                            .all()
+                        )
+                        if not wg_candidates:
+                            raise ValueError(f"引用的白名单地址组 '{wg_nm}' 不存在或无权限读取")
+                        if qualified:
+                            owner_gid = _resolve_group(code) if code else None
+                            wg_candidates = [g for g in wg_candidates if g.group_id == owner_gid]
+                        if len(wg_candidates) != 1:
+                            raise ValueError(
+                                "地址组不存在或名称不唯一，请使用 分组编码::组名，公共组用 ::组名"
+                            )
+                        chosen_wg = wg_candidates[0]
+                        if chosen_wg.id not in linked_wg_ids:
+                            linked_wg_ids.append(chosen_wg.id)
+
+                effective_addr = await ensure_port_mapping_no_conflict(
+                    db,
+                    public_ip_id=pub_ip_obj.id if pub_ip_obj else None,
+                    public_ip_text=pub_norm,
+                    protocol=proto,
+                    public_range=pub_pair,
+                    exclude_id=existing_pm.id if existing_pm else None,
+                )
+                values = {
+                    "name": name,
+                    "env": env_val,
+                    "status": rec.get("status") if merge else status_val,
+                    "access_policy": policy if not merge or rec.get("access_policy") else None,
+                    "gateway_device_id": gw_dev.id if gw_dev else None,
+                    "gateway_name": None if gw_dev else gw_name,
+                    "public_ip_id": pub_ip_obj.id if pub_ip_obj else None,
+                    "public_ip_text": effective_addr,
+                    "protocol": proto,
+                    "public_port_start": pub_pair.start,
+                    "public_port_end": pub_pair.end,
+                    "private_ip_id": priv_ip_obj.id if priv_ip_obj else None,
+                    "private_ip_text": priv_norm,
+                    "private_port_start": priv_pair.start,
+                    "private_port_end": priv_pair.end,
+                    "private_device_id": device.id if device else None,
+                    "private_cluster_id": cluster.id if cluster else None,
+                    "service_id": service.id if service else None,
+                    "owner": owner_val,
+                    "ticket_no": ticket_val,
+                    "expires_at": exp_dt,
+                    "description": desc_val,
+                }
+                before = None
+                old_links: set[int] = set()
+                if existing_pm:
+                    pm_obj = existing_pm
+                    if rec.get("group_code"):
+                        values["group_id"] = gid
+                    values = {
+                        key: value
+                        for key, value in values.items()
+                        if PM_IMPORT_COLUMNS.get(key, key) in rec
+                    }
+                    before = {k: getattr(pm_obj, k) for k in values}
+                    changed = _apply_field_update(pm_obj, values, req.conflict_strategy)
+                    # A supplied free-text address replaces its old ledger binding atomically.
+                    for field, addr, linked in (
+                        ("private_ip", priv_norm, priv_ip_obj),
+                        ("public_ip", effective_addr, pub_ip_obj),
+                        ("gateway", gw_name, gw_dev),
+                    ):
+                        text_key = "gateway_name" if field == "gateway" else f"{field}_text"
+                        id_key = "gateway_device_id" if field == "gateway" else f"{field}_id"
+                        if addr and addr != before[text_key] and not linked:
+                            setattr(pm_obj, id_key, None)
+                    if not any(
+                        (
+                            pm_obj.private_ip_id,
+                            pm_obj.private_ip_text,
+                            pm_obj.private_device_id,
+                            pm_obj.private_cluster_id,
+                            pm_obj.service_id,
+                        )
+                    ):
+                        raise ValueError("更新后必须至少保留一个私网目标")
+                    old_links = set(
+                        (
+                            await db.scalars(
+                                select(PortMappingWhitelistGroup.whitelist_group_id).filter_by(
+                                    port_mapping_id=pm_obj.id
+                                )
+                            )
+                        ).all()
+                    )
+                    before["whitelist_group_ids"] = sorted(old_links)
+                else:
+                    pm_obj = PortMapping(
+                        **values, group_id=gid, created_by=auth.user.id, updated_by=auth.user.id
+                    )
+                    db.add(pm_obj)
+                    await db.flush()
+                    changed = True
+                new_links = set(linked_wg_ids or [])
+                if merge or "whitelist_groups" not in rec:
+                    new_links |= old_links
+                if old_links - new_links:
+                    await db.execute(
+                        delete(PortMappingWhitelistGroup).where(
+                            PortMappingWhitelistGroup.port_mapping_id == pm_obj.id,
+                            PortMappingWhitelistGroup.whitelist_group_id.in_(old_links - new_links),
+                        )
+                    )
+                for wgid in new_links - old_links:
+                    db.add(
+                        PortMappingWhitelistGroup(
+                            port_mapping_id=pm_obj.id, whitelist_group_id=wgid
+                        )
+                    )
+                op_type = "skip"
+                if changed or old_links != new_links:
+                    pm_obj.updated_by = auth.user.id
+                    await db.flush()
+                    op_type = "update" if existing_pm else "create"
+                    after = {k: getattr(pm_obj, k) for k in values}
+                    after["whitelist_group_ids"] = sorted(new_links)
+                    await _audit_if_commit(
+                        op_type,
+                        "port_mapping",
+                        pm_obj.id,
+                        pm_obj.name,
+                        pm_obj.group_id,
+                        before=before,
+                        after=after,
+                    )
+                results.append(
+                    ExcelRowResult(
+                        sheet=sname,
+                        row_num=row_num,
+                        entity_type="port_mapping",
+                        natural_key=key,
+                        operation=op_type,
+                    )
+                )
+                await row_sp.commit()
+            except (ValueError, HTTPException, SQLAlchemyError) as exc:
+                await row_sp.rollback()
+                reason = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                results.append(
+                    ExcelRowResult(
+                        sheet=sname,
+                        row_num=row_num,
+                        entity_type="port_mapping",
+                        natural_key=key,
+                        operation="error",
+                        reason=str(reason),
+                    )
+                )
+
+        # Stage 9: Direct PortMapping whitelist entries (from 08_白名单 target_type=mapping)
+        for sname, row_num, rec in stage_rows["mapping_whitelist_entry"]:
+            tname = str(rec.get("target_name") or "").strip()
+            raw_cidr = str(rec.get("source_cidr") or "").strip()
+            key = f"mapping:{tname}/{raw_cidr}"
+            row_sp = await db.begin_nested()
+            try:
+                if not tname or not raw_cidr:
+                    raise ValueError("映射名称与源 IP/CIDR 均不能为空")
+                cidr = normalize_source_cidr(raw_cidr)
+                stmt = select(PortMapping).filter_by(name=tname, deleted_at=None)
+                if rec.get("group_code"):
+                    stmt = stmt.filter_by(group_id=_resolve_group(rec["group_code"]))
+                matches = list((await db.scalars(stmt)).all())
+                if len(matches) != 1:
+                    raise ValueError("端口映射不存在或名称匹配不唯一")
+                pm_obj = matches[0]
+                await _require_existing_perm("port_mapping", pm_obj.id, pm_obj.group_id)
+                op_type = await _upsert_whitelist_entry(pm_obj, cidr, rec)
+                results.append(
+                    ExcelRowResult(
+                        sheet=sname,
+                        row_num=row_num,
+                        entity_type="port_mapping",
+                        natural_key=key,
+                        operation=op_type,
+                    )
+                )
+                await row_sp.commit()
+            except (ValueError, HTTPException, SQLAlchemyError) as exc:
+                await row_sp.rollback()
+                reason = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                results.append(
+                    ExcelRowResult(
+                        sheet=sname,
+                        row_num=row_num,
+                        entity_type="port_mapping",
+                        natural_key=key,
+                        operation="error",
+                        reason=str(reason),
+                    )
+                )
+
         create_cnt = sum(1 for r in results if r.operation == "create")
         update_cnt = sum(1 for r in results if r.operation == "update")
         skip_cnt = sum(1 for r in results if r.operation == "skip")
@@ -1816,7 +2434,7 @@ async def export_assets_workbook(
     group_id: int | None,
     env: str | None,
 ) -> bytes:
-    """Export scoped assets to 6-sheet standard workbook or flattened wide-table (never exports credentials)."""
+    """Export scoped assets to 8-sheet standard workbook or flattened wide-table (never exports credentials)."""
     if not auth.has_any_permission("excel:export") and not auth.is_superadmin:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="缺少 excel:export 导出权限")
 
@@ -1886,6 +2504,73 @@ async def export_assets_workbook(
         else []
     )
     urls = list((await db.execute(_scope_filter(UrlEntry, "url"))).scalars().all())
+    port_mappings = list(
+        (await db.execute(_scope_filter(PortMapping, "port_mapping"))).scalars().all()
+    )
+    wg_stmt = apply_whitelist_group_read_filter(
+        select(WhitelistGroup).where(WhitelistGroup.deleted_at.is_(None)), auth, "excel:export"
+    )
+    if group_id is not None:
+        wg_stmt = wg_stmt.where(
+            or_(WhitelistGroup.group_id == group_id, WhitelistGroup.group_id.is_(None))
+        )
+    whitelist_groups = list((await db.execute(wg_stmt.order_by(WhitelistGroup.id.asc()))).scalars().all())
+    # Never render a deleted private scope as an empty (public) group code.
+    whitelist_groups = [
+        g for g in whitelist_groups if g.group_id is None or g.group_id in group_codes
+    ]
+    wg_by_id = {g.id: g for g in whitelist_groups}
+    pm_ids = [p.id for p in port_mappings]
+    pm_wg_links = (
+        await db.execute(
+            select(
+                PortMappingWhitelistGroup.port_mapping_id,
+                PortMappingWhitelistGroup.whitelist_group_id,
+            ).where(PortMappingWhitelistGroup.port_mapping_id.in_(pm_ids))
+        )
+    ).all() if pm_ids else []
+    pm_wg_names: dict[int, list[str]] = {}
+    group_scopes: dict[str, set[int | None]] = {}
+    for wg in whitelist_groups:
+        group_scopes.setdefault(wg.name, set()).add(wg.group_id)
+    for pmid, wgid in pm_wg_links:
+        if wgid in wg_by_id:
+            wg = wg_by_id[wgid]
+            ref = wg.name
+            if len(group_scopes[wg.name]) > 1 or "::" in wg.name:
+                ref = f"{group_codes[wg.group_id] if wg.group_id else ''}::{wg.name}"
+            pm_wg_names.setdefault(pmid, []).append(ref)
+
+    direct_wl_entries = (
+        list(
+            (
+                await db.execute(
+                    select(WhitelistEntry)
+                    .where(WhitelistEntry.port_mapping_id.in_(pm_ids))
+                    .order_by(WhitelistEntry.id.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if pm_ids
+        else []
+    )
+    group_wl_entries = (
+        list(
+            (
+                await db.execute(
+                    select(WhitelistEntry)
+                    .where(WhitelistEntry.whitelist_group_id.in_(list(wg_by_id.keys())))
+                    .order_by(WhitelistEntry.id.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if wg_by_id
+        else []
+    )
 
     wb = Workbook()
     wb.remove(wb.active)
@@ -2061,6 +2746,87 @@ async def export_assets_workbook(
                 for u in urls
             ],
         )
+
+        pm_by_id = {p.id: p for p in port_mappings}
+        _make_sheet(
+            "07_端口映射",
+            SHEET_DEFINITIONS[6][1],
+            [
+                [
+                    pm.name,
+                    format_ip_str(ip_by_id[pm.public_ip_id].ip_address)
+                    if pm.public_ip_id in ip_by_id
+                    else (pm.public_ip_text or ""),
+                    pm.protocol,
+                    format_port_range(pm.public_port_start, pm.public_port_end),
+                    format_ip_str(ip_by_id[pm.private_ip_id].ip_address)
+                    if pm.private_ip_id in ip_by_id
+                    else (pm.private_ip_text or ""),
+                    format_port_range(pm.private_port_start, pm.private_port_end),
+                    pm.access_policy,
+                    ",".join(pm_wg_names.get(pm.id, [])),
+                    dev_by_id[pm.gateway_device_id].hostname
+                    if pm.gateway_device_id in dev_by_id
+                    else (pm.gateway_name or "") if pm.gateway_device_id is None else "",
+                    cl_by_id[pm.private_cluster_id].name
+                    if pm.private_cluster_id in cl_by_id
+                    else "",
+                    dev_by_id[pm.private_device_id].hostname
+                    if pm.private_device_id in dev_by_id
+                    else "",
+                    svc_by_id[pm.service_id].name if pm.service_id in svc_by_id else "",
+                    pm.env or "",
+                    pm.status,
+                    pm.owner or "",
+                    pm.ticket_no or "",
+                    ensure_utc(pm.expires_at).isoformat() if pm.expires_at else "",
+                    group_codes.get(pm.group_id, "") if pm.group_id else "",
+                    pm.description or "",
+                ]
+                for pm in port_mappings
+            ],
+        )
+
+        populated = {e.whitelist_group_id for e in group_wl_entries}
+        wl_export_rows: list[list[Any]] = [
+            ["group", wg.name, "", "", "", "", "", group_codes.get(wg.group_id, ""), ""]
+            for wg in whitelist_groups if wg.id not in populated
+        ]
+        for e in group_wl_entries:
+            wg = wg_by_id.get(e.whitelist_group_id) if e.whitelist_group_id else None
+            if wg is None:
+                continue
+            wl_export_rows.append(
+                [
+                    "group",
+                    wg.name,
+                    format_display_cidr(str(e.source_cidr)),
+                    e.label or "",
+                    "true" if e.is_enabled else "false",
+                    e.ticket_no or "",
+                    ensure_utc(e.expires_at).isoformat() if e.expires_at else "",
+                    group_codes.get(wg.group_id, "") if wg.group_id else "",
+                    e.description or "",
+                ]
+            )
+        for e in direct_wl_entries:
+            pm = pm_by_id.get(e.port_mapping_id) if e.port_mapping_id else None
+            if pm is None:
+                continue
+            wl_export_rows.append(
+                [
+                    "mapping",
+                    pm.name,
+                    format_display_cidr(str(e.source_cidr)),
+                    e.label or "",
+                    "true" if e.is_enabled else "false",
+                    e.ticket_no or "",
+                    ensure_utc(e.expires_at).isoformat() if e.expires_at else "",
+                    group_codes.get(pm.group_id, ""),
+                    e.description or "",
+                ]
+            )
+        _make_sheet("08_白名单", SHEET_DEFINITIONS[7][1], wl_export_rows)
     else:
         # Flattened wide-table overview
         _, wide_dev_clusters = await load_device_cluster_labels(db, dev_by_id.keys())
@@ -2118,6 +2884,41 @@ async def export_assets_workbook(
                     u.status,
                     group_codes.get(u.group_id, "") if u.group_id else "",
                     u.description or "",
+                ]
+            )
+        for pm in port_mappings:
+            pub_ep = format_endpoint(
+                format_ip_str(ip_by_id[pm.public_ip_id].ip_address)
+                if pm.public_ip_id in ip_by_id
+                else pm.public_ip_text,
+                pm.public_port_start,
+                pm.public_port_end,
+            )
+            priv_ep = format_endpoint(
+                format_ip_str(ip_by_id[pm.private_ip_id].ip_address)
+                if pm.private_ip_id in ip_by_id
+                else pm.private_ip_text,
+                pm.private_port_start,
+                pm.private_port_end,
+            )
+            ws.append(
+                [
+                    f"端口映射({pm.protocol.upper()})",
+                    pm.name,
+                    f"{pub_ep} -> {priv_ep}",
+                    pm.access_policy,
+                    dev_by_id[pm.private_device_id].hostname
+                    if pm.private_device_id in dev_by_id
+                    else (
+                        cl_by_id[pm.private_cluster_id].name
+                        if pm.private_cluster_id in cl_by_id
+                        else ""
+                    ),
+                    svc_by_id[pm.service_id].name if pm.service_id in svc_by_id else "",
+                    pm.env or "",
+                    pm.status,
+                    group_codes.get(pm.group_id, "") if pm.group_id else "",
+                    pm.description or "",
                 ]
             )
 

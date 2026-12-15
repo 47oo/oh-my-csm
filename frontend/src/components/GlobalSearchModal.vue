@@ -93,7 +93,7 @@ function openHit(hit: SearchHit) {
   <n-modal
     :show="show"
     preset="card"
-    title="全局聚合秒搜（IP / 域名 / URL / 主机名 / MAC / 服务 / 集群 / 网段）"
+    title="全局聚合秒搜（IP / 域名 / 主机名 / 端口映射 / 白名单源 IP / 服务 / 集群）"
     class="w-680px"
     @update:show="(v: boolean) => emit('update:show', v)"
   >
@@ -102,7 +102,7 @@ function openHit(hit: SearchHit) {
       size="large"
       autofocus
       clearable
-      placeholder="输入任意 IP、域名、主机名、MAC 或服务名立即反查..."
+      placeholder="输入任意 IP、CIDR、域名、端口、主机名、MAC、工单号或服务名立即反查..."
     />
 
     <n-spin :show="loading" class="mt-4">

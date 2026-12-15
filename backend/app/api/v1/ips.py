@@ -49,6 +49,7 @@ from app.services.assets import (
     validate_ip_in_subnet,
 )
 from app.services.audit import record_audit
+from app.services.port_mappings import build_related_port_mapping_cards
 from app.services.scope import (
     apply_scope_filter,
     is_card_restricted,
@@ -612,6 +613,8 @@ async def get_ip_detail(
         .all()
     )
 
+    pm_cards = await build_related_port_mapping_cards(db, scope, ip_ids=[ip_obj.id])
+
     return IpDetailOut(
         **base_out.model_dump(),
         subnet=subnet_card,
@@ -620,6 +623,7 @@ async def get_ip_detail(
         vip_bindings=vip_bindings,
         services=service_cards,
         urls=url_cards,
+        port_mappings=pm_cards,
         recent_audits=[AuditLogOut.model_validate(a) for a in audits],
     )
 

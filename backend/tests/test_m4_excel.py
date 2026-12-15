@@ -42,12 +42,14 @@ async def test_standard_6sheet_template_preview_commit_and_export(client: AsyncC
         )
     ).json()
 
-    # 1. Download 6-sheet standard template (contains 1 complete example chain!)
+    # 1. Download 8-sheet standard template (contains 1 complete example chain!)
     tpl_resp = await client.get("/api/v1/excel/template", headers=hdr)
     assert tpl_resp.status_code == 200
     wb = load_workbook(io.BytesIO(tpl_resp.content))
-    assert len(wb.sheetnames) == 6
+    assert len(wb.sheetnames) == 8
     assert "03_网卡" in wb.sheetnames
+    assert "07_端口映射" in wb.sheetnames
+    assert "08_白名单" in wb.sheetnames
     for sheet_name in ("03_网卡", "06_URL"):
         sheet = wb[sheet_name]
         headers = [cell.value for cell in sheet[1]]
@@ -75,7 +77,7 @@ async def test_standard_6sheet_template_preview_commit_and_export(client: AsyncC
         )
     ).json()
     assert preview["error_count"] == 0
-    assert preview["create_count"] == 6
+    assert preview["create_count"] == 8
     assert preview["can_commit"] is True
 
     # Confirm DB still has 0 devices before commit
@@ -91,7 +93,7 @@ async def test_standard_6sheet_template_preview_commit_and_export(client: AsyncC
         )
     ).json()
     assert committed["status"] == "completed"
-    assert committed["created_count"] == 6
+    assert committed["created_count"] == 8
     assert committed["failed_count"] == 0
 
     # Verify full chain exists and IP auto-matched subnet + NIC!
@@ -111,14 +113,16 @@ async def test_standard_6sheet_template_preview_commit_and_export(client: AsyncC
         )
     ).json()
     assert re_preview["create_count"] == 0
-    assert re_preview["skip_count"] == 6
+    assert re_preview["skip_count"] == 8
 
-    # 5. Export both 6-sheet and wide-table workbooks
+    # 5. Export both 8-sheet and wide-table workbooks
     exp6 = await client.post("/api/v1/excel/export", json={"mode": "multi_sheet"}, headers=hdr)
     assert exp6.status_code == 200
     exp6_wb = load_workbook(io.BytesIO(exp6.content))
-    assert len(exp6_wb.sheetnames) == 6
+    assert len(exp6_wb.sheetnames) == 8
     assert exp6_wb["04_IP"].max_row == 3  # 2 headers + 1 IP row
+    assert exp6_wb["07_端口映射"].max_row == 3  # 2 headers + 1 PortMapping row
+    assert exp6_wb["08_白名单"].max_row == 3  # 2 headers + 1 Whitelist entry row
     for sheet_name in ("03_网卡", "06_URL"):
         sheet = exp6_wb[sheet_name]
         headers = [cell.value for cell in sheet[1]]

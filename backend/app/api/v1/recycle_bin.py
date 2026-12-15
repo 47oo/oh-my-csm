@@ -21,6 +21,7 @@ from app.models.assets import (
     UrlEntry,
 )
 from app.models.credentials import Credential
+from app.models.port_mappings import PortMapping, WhitelistGroup
 from app.models.system import NetworkZone, OpsGroup
 from app.schemas.common import MessageResponse
 from app.schemas.m3 import RecycleBinItemOut
@@ -31,6 +32,11 @@ from app.services.assets import (
     load_group_names,
 )
 from app.services.audit import record_audit
+from app.services.port_mappings import (
+    PortRange,
+    ensure_port_mapping_no_conflict,
+    format_endpoint,
+)
 from app.services.scope import ResolvedScope, resolve_scope
 
 router = APIRouter(prefix="/recycle-bin", tags=["回收站"])
@@ -43,6 +49,8 @@ RECYCLE_MODELS: dict[str, type] = {
     "ip": IPAddress,
     "service": Service,
     "url": UrlEntry,
+    "port_mapping": PortMapping,
+    "whitelist_group": WhitelistGroup,
     "credential": Credential,
     "ops_group": OpsGroup,
     "network_zone": NetworkZone,
@@ -58,6 +66,13 @@ def _describe_deleted(entity_type: str, obj: Any) -> tuple[str, str | None]:
         return str(obj.cidr), obj.name
     if entity_type == "url":
         return str(obj.name), obj.full_url
+    if entity_type == "port_mapping":
+        return (
+            str(obj.name),
+            f"{format_endpoint(obj.public_ip_text, obj.public_port_start, obj.public_port_end)} ({obj.protocol.upper()})",
+        )
+    if entity_type == "whitelist_group":
+        return str(obj.name), obj.code or ("公共白名单组" if obj.group_id is None else "分组白名单组")
     if entity_type == "credential":
         return str(obj.purpose), f"{obj.target_type}:{obj.target_id}"
     if entity_type == "nic":
@@ -212,6 +227,28 @@ async def _check_restore_conflict(db: AsyncSession, entity_type: str, obj: Any) 
         if c is not None:
             return f"已存在同名或同编码网络域 '{obj.name} ({obj.code})'"
 
+    elif entity_type == "port_mapping":
+        await ensure_port_mapping_no_conflict(
+            db,
+            public_ip_id=obj.public_ip_id,
+            public_ip_text=obj.public_ip_text,
+            protocol=obj.protocol,
+            public_range=PortRange(obj.public_port_start, obj.public_port_end),
+            exclude_id=obj.id,
+        )
+
+    elif entity_type == "whitelist_group":
+        stmt = select(WhitelistGroup.id).where(
+            WhitelistGroup.name == obj.name,
+            WhitelistGroup.deleted_at.is_(None),
+        )
+        if obj.group_id is None:
+            stmt = stmt.where(WhitelistGroup.group_id.is_(None))
+        else:
+            stmt = stmt.where(WhitelistGroup.group_id == obj.group_id)
+        if (await db.execute(stmt)).scalar_one_or_none() is not None:
+            return f"同归属范围内已存在同名白名单地址组 '{obj.name}'，无法恢复"
+
     return None
 
 
@@ -224,8 +261,21 @@ def _can_restore_item(
 ) -> bool:
     if auth.is_superadmin or (gid is not None and auth.has_permission_in_group("recycle_bin:restore", gid)):
         return True
-    if entity_type in {"cluster", "device", "nic", "ip", "service", "url", "subnet"}:
+    if entity_type in {
+        "cluster",
+        "device",
+        "nic",
+        "ip",
+        "service",
+        "url",
+        "subnet",
+        "port_mapping",
+    }:
         return restore_scope.allows(entity_type, obj.id, gid)
+    if entity_type == "whitelist_group":
+        if gid is None:
+            return auth.has_global_permission("system:manage")
+        return auth.has_permission_in_group("recycle_bin:restore", gid)
     if entity_type == "credential":
         return restore_scope.allows(obj.target_type, obj.target_id, gid)
     return False
@@ -379,6 +429,13 @@ async def purge_item(
 
     gid = await _item_group_id(db, entity_type, obj)
     label, _ = _describe_deleted(entity_type, obj)
+    if entity_type == "ops_group":
+        # SET NULL would make private assets public, including those restored later.
+        for dependent in (WhitelistGroup, PortMapping):
+            if await db.scalar(select(dependent.id).where(dependent.group_id == obj.id).limit(1)):
+                raise HTTPException(
+                    status_code=409, detail="请先处理该分组下的端口映射和白名单地址组（含回收站）"
+                )
     await db.delete(obj)
     await db.flush()
 

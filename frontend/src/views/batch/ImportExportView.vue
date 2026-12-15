@@ -85,7 +85,7 @@ async function loadBatches() {
 async function handleDownloadTemplate() {
   try {
     await excelApi.downloadTemplate()
-    message.success('标准 6-Sheet 导入模板已开始下载')
+    message.success('标准 8-Sheet 导入模板已开始下载')
   } catch (err) {
     message.error(extractErrorMessage(err, '模板下载失败'))
   }
@@ -252,7 +252,7 @@ const previewColumns: DataTableColumns<ExcelRowResult> = [
 const batchColumns: DataTableColumns<ImportBatchItem> = [
   { title: '批次 #', key: 'id', width: 80 },
   { title: '文件名', key: 'filename', ellipsis: { tooltip: true } },
-  { title: '模式', key: 'mode', width: 110, render: (r) => (r.mode === 'multi_sheet' ? '6-Sheet 模板' : '宽表映射') },
+  { title: '模式', key: 'mode', width: 110, render: (r) => (r.mode === 'multi_sheet' ? '8-Sheet 模板' : '宽表映射') },
   { title: '新增', key: 'created_count', width: 70 },
   { title: '更新', key: 'updated_count', width: 70 },
   { title: '跳过', key: 'skipped_count', width: 70 },
@@ -297,7 +297,7 @@ onMounted(loadInit)
       <n-tab-pane name="import" tab="批量导入向导">
         <div class="mb-6 mt-2">
           <n-steps :current="step" size="small">
-            <n-step title="上传 Excel" description="支持 6-Sheet 标准模板或任意单 Sheet 宽表" />
+            <n-step title="上传 Excel" description="支持标准多 Sheet 模板（含端口映射与白名单）或任意单 Sheet 宽表" />
             <n-step title="映射与策略" description="配置列映射、重复合并与错误处理方式" />
             <n-step title="Dry-run 预览" description="核对新增/更新/错误明细（未落库）" />
             <n-step title="执行结果" description="确认入库并追溯批次号" />
@@ -307,12 +307,12 @@ onMounted(loadInit)
         <!-- Step 1 -->
         <div v-if="step === 1" class="space-y-4">
           <n-alert type="info">
-            推荐下载标准 6-Sheet 模板（包含 集群 / 设备 / 网卡 / IP / 服务与端点 / URL），也支持直接上传你现有的零散单 Sheet 宽表并在下一步映射列名。
+            推荐下载标准 8-Sheet 模板（包含 集群 / 设备 / 网卡 / IP / 服务与端点 / URL / 端口映射 / 白名单，向下兼容旧 6-Sheet 文件），也支持直接上传你现有的零散单 Sheet 宽表并在下一步映射列名。
           </n-alert>
 
           <div class="flex gap-3">
             <n-button type="primary" secondary @click="handleDownloadTemplate">
-              下载标准 6-Sheet Excel 模板
+              下载标准 8-Sheet Excel 模板
             </n-button>
           </div>
 
@@ -348,7 +348,7 @@ onMounted(loadInit)
               <n-form-item label="导入模式">
                 <n-radio-group v-model:value="importCfg.mode">
                   <n-space>
-                    <n-radio value="multi_sheet">标准 6-Sheet 模板</n-radio>
+                    <n-radio value="multi_sheet">标准 8-Sheet 模板</n-radio>
                     <n-radio value="wide_table">单 Sheet 宽表列映射</n-radio>
                   </n-space>
                 </n-radio-group>
@@ -501,7 +501,7 @@ onMounted(loadInit)
             <n-form-item label="导出格式">
               <n-radio-group v-model:value="exportCfg.mode">
                 <n-space vertical>
-                  <n-radio value="multi_sheet">标准 6-Sheet 完整台账（可直接修改后二次导入）</n-radio>
+                  <n-radio value="multi_sheet">标准 8-Sheet 完整台账（可直接修改后二次导入）</n-radio>
                   <n-radio value="wide_table">单 Sheet 扁平宽表（适合汇报与盘点）</n-radio>
                 </n-space>
               </n-radio-group>

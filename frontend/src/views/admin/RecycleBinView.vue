@@ -20,6 +20,8 @@ const typeOptions = [
   { label: 'IP 地址', value: 'ip' },
   { label: '服务', value: 'service' },
   { label: 'URL', value: 'url' },
+  { label: '端口映射', value: 'port_mapping' },
+  { label: '白名单地址组', value: 'whitelist_group' },
   { label: '凭据', value: 'credential' },
   { label: '运维分组', value: 'ops_group' },
   { label: '网络域', value: 'network_zone' },

@@ -11,6 +11,7 @@ from app.core.permissions import AuthContext, get_current_auth
 from app.core.security import CredentialCipher, utc_now
 from app.models.assets import NIC, Cluster, Device, Service, UrlEntry
 from app.models.credentials import Credential
+from app.models.port_mappings import PortMapping
 from app.schemas.common import MessageResponse
 from app.schemas.m3 import (
     CredentialCreate,
@@ -85,6 +86,18 @@ async def _resolve_target_scope(
         if obj is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="关联 URL 不存在")
         return obj.group_id, f"url:{obj.name}"
+
+    if target_type == "port_mapping":
+        obj = (
+            await db.execute(
+                select(PortMapping).where(
+                    PortMapping.id == target_id, PortMapping.deleted_at.is_(None)
+                )
+            )
+        ).scalar_one_or_none()
+        if obj is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="关联端口映射不存在")
+        return obj.group_id, f"port_mapping:{obj.name}"
 
     raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="不支持的目标类型")
 

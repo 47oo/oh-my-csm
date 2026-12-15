@@ -40,6 +40,7 @@ from app.services.assets import (
     sync_entity_tags,
 )
 from app.services.audit import record_audit
+from app.services.port_mappings import build_related_port_mapping_cards
 from app.services.scope import (
     apply_scope_filter,
     is_card_restricted,
@@ -519,6 +520,13 @@ async def get_url_detail(
         .all()
     )
 
+    pm_cards = await build_related_port_mapping_cards(
+        db,
+        scope,
+        ip_ids=[entry.entry_ip_id] if entry.entry_ip_id else None,
+        service_id=entry.service_id,
+    )
+
     return UrlDetailOut(
         **base_out.model_dump(),
         service=service_card,
@@ -527,6 +535,7 @@ async def get_url_detail(
         devices=device_cards,
         nics=nic_cards,
         ips=ip_cards,
+        port_mappings=pm_cards,
         recent_audits=[AuditLogOut.model_validate(a) for a in audits],
     )
 

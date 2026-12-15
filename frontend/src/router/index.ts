@@ -68,6 +68,12 @@ const routes: RouteRecordRaw[] = [
         meta: { title: 'URL 入口' },
       },
       {
+        path: 'port-mappings',
+        name: 'port-mappings',
+        component: () => import('@/views/assets/PortMappingsView.vue'),
+        meta: { title: '端口映射与白名单' },
+      },
+      {
         path: 'import-export',
         name: 'import-export',
         component: () => import('@/views/batch/ImportExportView.vue'),

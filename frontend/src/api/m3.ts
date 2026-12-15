@@ -1,10 +1,11 @@
+import type { RiskCounts, RiskFlag } from '@/utils/mappingRisks'
 import api from './client'
 import type { AssetEntityType } from './assets'
 import type { AuditLogItem } from './system'
 
 export interface CredentialItem {
   id: number
-  target_type: 'cluster' | 'device' | 'nic' | 'service' | 'url'
+  target_type: 'cluster' | 'device' | 'nic' | 'service' | 'url' | 'port_mapping'
   target_id: number
   group_id: number | null
   purpose: string
@@ -46,7 +47,15 @@ export interface GlobalSearchResponse {
   groups: SearchGroup[]
 }
 
-export type BatchEntity = 'clusters' | 'devices' | 'nics' | 'subnets' | 'ips' | 'services' | 'urls'
+export type BatchEntity =
+  | 'clusters'
+  | 'devices'
+  | 'nics'
+  | 'subnets'
+  | 'ips'
+  | 'services'
+  | 'urls'
+  | 'port_mappings'
 export type BatchAction = 'tag_add' | 'tag_remove' | 'move_group' | 'update_status' | 'delete'
 
 export interface BatchOperationResponse {
@@ -88,6 +97,19 @@ export interface DashboardEnhanced {
     devices_without_group: number
   }
   duplicate_hostnames: Array<{ hostname: string; count: number }>
+  port_mapping_risk_counts: RiskCounts
+  standalone_group_risk_counts: RiskCounts
+  port_mapping_risks?: Array<{
+    entity_type: 'port_mapping' | 'whitelist_group'
+    id: number
+    name: string
+    public_endpoint: string
+    protocol: string
+    access_policy: string
+    risk_flags: RiskFlag[]
+    risk_summary: string
+    expires_at: string | null
+  }>
   recent_audits: AuditLogItem[]
 }
 

@@ -7,11 +7,12 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
+from app.schemas.port_mappings import RiskFlag
 from app.schemas.system import AuditLogOut
 
 # ---------------- Credentials ----------------
 
-CredentialTargetType = Literal["cluster", "device", "nic", "service", "url"]
+CredentialTargetType = Literal["cluster", "device", "nic", "service", "url", "port_mapping"]
 
 
 class CredentialCreate(BaseModel):
@@ -63,7 +64,17 @@ class SearchCluster(BaseModel):
 
 
 class SearchHit(BaseModel):
-    entity_type: Literal["cluster", "device", "nic", "subnet", "ip", "service", "url"]
+    entity_type: Literal[
+        "cluster",
+        "device",
+        "nic",
+        "subnet",
+        "ip",
+        "service",
+        "url",
+        "port_mapping",
+        "whitelist_group",
+    ]
     id: int
     title: str
     subtitle: str | None = None
@@ -92,7 +103,16 @@ class GlobalSearchOut(BaseModel):
 
 # ---------------- Batch Operations ----------------
 
-BatchEntity = Literal["clusters", "devices", "nics", "subnets", "ips", "services", "urls"]
+BatchEntity = Literal[
+    "clusters",
+    "devices",
+    "nics",
+    "subnets",
+    "ips",
+    "services",
+    "urls",
+    "port_mappings",
+]
 BatchAction = Literal["tag_add", "tag_remove", "move_group", "update_status", "delete"]
 
 
@@ -155,10 +175,25 @@ class DuplicateHostnameAlert(BaseModel):
     count: int
 
 
+class PortMappingRiskAlert(BaseModel):
+    entity_type: Literal["port_mapping", "whitelist_group"] = "port_mapping"
+    id: int
+    name: str
+    public_endpoint: str
+    protocol: str
+    access_policy: str
+    risk_flags: list[RiskFlag]
+    risk_summary: str
+    expires_at: datetime | None = None
+
+
 class DashboardEnhancedOut(BaseModel):
     counts: dict[str, int]
     top_subnets: list[TopSubnetAlert]
     expiring_urls: list[ExpiringUrlAlert]
     incomplete_counts: dict[str, int]
     duplicate_hostnames: list[DuplicateHostnameAlert]
+    standalone_group_risk_counts: dict[str, int] = Field(default_factory=dict)
+    port_mapping_risk_counts: dict[str, int] = Field(default_factory=dict)
+    port_mapping_risks: list[PortMappingRiskAlert] = Field(default_factory=list)
     recent_audits: list[AuditLogOut]

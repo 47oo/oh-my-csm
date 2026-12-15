@@ -17,6 +17,7 @@ from app.api.v1 import (
     ips,
     network_zones,
     nics,
+    port_mappings,
     recycle_bin,
     roles,
     search,
@@ -25,6 +26,7 @@ from app.api.v1 import (
     tags,
     urls,
     users,
+    whitelist_groups,
 )
 
 api_router = APIRouter()
@@ -43,6 +45,8 @@ api_router.include_router(nics.router)
 api_router.include_router(ips.router)
 api_router.include_router(services.router)
 api_router.include_router(urls.router)
+api_router.include_router(port_mappings.router)
+api_router.include_router(whitelist_groups.router)
 api_router.include_router(groups.router)
 api_router.include_router(users.router)
 api_router.include_router(roles.router)

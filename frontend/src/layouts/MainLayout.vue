@@ -11,6 +11,7 @@ import {
   LayersOutline,
   AppsOutline,
   LinkOutline,
+  SwapHorizontalOutline,
   CloudUploadOutline,
   PeopleOutline,
   PersonOutline,
@@ -89,6 +90,7 @@ const menuOptions = computed<MenuOption[]>(() => {
         { label: 'IP 地址台账', key: '/ips', icon: renderIcon(GlobeOutline) },
         { label: '服务管理', key: '/services', icon: renderIcon(AppsOutline) },
         { label: 'URL 入口', key: '/urls', icon: renderIcon(LinkOutline) },
+        { label: '端口映射与白名单', key: '/port-mappings', icon: renderIcon(SwapHorizontalOutline) },
       ],
     },
     {

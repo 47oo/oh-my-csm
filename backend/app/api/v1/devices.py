@@ -17,6 +17,7 @@ from app.models.assets import (
     ClusterDevice,
     Device,
     IPAddress,
+    IPVIPBinding,
     Service,
     ServiceEndpoint,
 )
@@ -45,6 +46,7 @@ from app.services.assets import (
     sync_entity_tags,
 )
 from app.services.audit import record_audit
+from app.services.port_mappings import build_related_port_mapping_cards
 from app.services.scope import (
     apply_scope_filter,
     is_card_restricted,
@@ -424,6 +426,18 @@ async def get_device_detail(
 
     # Services running on this device or on any of its IPs
     ip_ids = [ip_obj.id for ip_obj in ip_rows]
+    if nic_ids:
+        ip_ids.extend(
+            await db.scalars(
+                select(IPAddress.id)
+                .join(IPVIPBinding, IPVIPBinding.ip_id == IPAddress.id)
+                .where(
+                    IPVIPBinding.target_type == "nic",
+                    IPVIPBinding.target_id.in_(nic_ids),
+                    IPAddress.deleted_at.is_(None),
+                )
+            )
+        )
     svc_cond = ServiceEndpoint.device_id == device.id
     if ip_ids:
         svc_cond = or_(svc_cond, ServiceEndpoint.ip_id.in_(ip_ids))
@@ -501,12 +515,17 @@ async def get_device_detail(
         .all()
     )
 
+    pm_cards = await build_related_port_mapping_cards(
+        db, scope, device_id=device.id, ip_ids=ip_ids, service_ids=[s.id for s in svc_rows]
+    )
+
     return DeviceDetailOut(
         **base_out.model_dump(),
         clusters=cluster_cards,
         nics=nic_outs,
         ips=ip_cards,
         services=service_cards,
+        port_mappings=pm_cards,
         recent_audits=[AuditLogOut.model_validate(a) for a in audits],
     )
 

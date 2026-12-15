@@ -1,4 +1,4 @@
-"""Global aggregated instant search across all 7 asset domains (Ctrl/Cmd + K)."""
+"""Global aggregated instant search across asset domains (Ctrl/Cmd + K)."""
 
 from __future__ import annotations
 
@@ -17,8 +17,22 @@ from app.models.assets import (
     Subnet,
     UrlEntry,
 )
+from app.models.port_mappings import (
+    PortMapping,
+    PortMappingWhitelistGroup,
+    WhitelistEntry,
+    WhitelistGroup,
+)
 from app.schemas.m3 import GlobalSearchOut, SearchGroup, SearchHit
 from app.services.assets import format_ip_str, load_group_names
+from app.services.port_mappings import (
+    apply_whitelist_group_read_filter,
+    cidr_matches_query,
+    format_display_cidr,
+    format_endpoint,
+    normalize_endpoint_addr,
+    parse_query_network,
+)
 from app.services.scope import apply_scope_filter, resolve_scope
 from app.services.search_clusters import attach_cluster_names
 
@@ -156,6 +170,145 @@ async def global_search(
     ).limit(limit_per_group)
     sub_rows = list((await db.execute(sub_stmt)).scalars().all())
 
+    # 8. Port Mappings (text, port, AND whitelist CIDR containment hit)
+    query_net = parse_query_network(keyword)
+    pm_text_conds = [
+        PortMapping.name.ilike(pattern),
+        PortMapping.public_ip_text.ilike(pattern),
+        PortMapping.private_ip_text.ilike(pattern),
+        PortMapping.gateway_name.ilike(pattern) & (
+            PortMapping.gateway_device_id.is_(None)
+            | PortMapping.gateway_device_id.in_(
+                apply_scope_filter(select(Device.id).filter_by(deleted_at=None), Device, "device", scope)
+            )
+        ),
+        PortMapping.owner.ilike(pattern),
+        PortMapping.ticket_no.ilike(pattern),
+        PortMapping.description.ilike(pattern),
+    ]
+    if keyword.isdigit():
+        pnum = int(keyword)
+        if 1 <= pnum <= 65535:
+            pm_text_conds.append(
+                (PortMapping.public_port_start <= pnum) & (PortMapping.public_port_end >= pnum)
+            )
+            pm_text_conds.append(
+                (PortMapping.private_port_start <= pnum) & (PortMapping.private_port_end >= pnum)
+            )
+    pm_base_stmt = apply_scope_filter(
+        select(PortMapping).where(PortMapping.deleted_at.is_(None)),
+        PortMapping,
+        "port_mapping",
+        scope,
+    )
+    pm_rows = list(
+        (await db.execute(pm_base_stmt.where(or_(*pm_text_conds)).limit(limit_per_group)))
+        .scalars()
+        .all()
+    )
+    pm_hit_note: dict[int, str] = {}
+
+    # 9. Whitelist Groups (text AND CIDR containment hit)
+    wg_base_stmt = apply_whitelist_group_read_filter(
+        select(WhitelistGroup).where(WhitelistGroup.deleted_at.is_(None)), auth
+    )
+    wg_rows = list(
+        (
+            await db.execute(
+                wg_base_stmt.where(
+                    or_(
+                        WhitelistGroup.name.ilike(pattern),
+                        WhitelistGroup.code.ilike(pattern),
+                        WhitelistGroup.owner.ilike(pattern),
+                        WhitelistGroup.description.ilike(pattern),
+                    )
+                ).limit(limit_per_group)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    wg_hit_note: dict[int, str] = {}
+
+    if query_net is not None:
+        readable_wgs = list((await db.execute(wg_base_stmt)).scalars().all())
+        readable_wg_ids = {g.id for g in readable_wgs}
+        readable_wg_by_id = {g.id: g for g in readable_wgs}
+
+        scoped_pm_ids = set(
+            (await db.execute(pm_base_stmt.with_only_columns(PortMapping.id))).scalars().all()
+        )
+
+        wl_conds = []
+        if scoped_pm_ids:
+            wl_conds.append(WhitelistEntry.port_mapping_id.in_(scoped_pm_ids))
+        if readable_wg_ids:
+            wl_conds.append(WhitelistEntry.whitelist_group_id.in_(readable_wg_ids))
+
+        all_wl_entries = (
+            list((await db.execute(select(WhitelistEntry).where(or_(*wl_conds)))).scalars().all())
+            if wl_conds
+            else []
+        )
+        matched_direct_pm_cidrs: dict[int, list[str]] = {}
+        matched_wg_cidrs: dict[int, list[str]] = {}
+        for we in all_wl_entries:
+            if not cidr_matches_query(str(we.source_cidr), query_net):
+                continue
+            disp = format_display_cidr(str(we.source_cidr))
+            if we.port_mapping_id is not None and we.port_mapping_id in scoped_pm_ids:
+                matched_direct_pm_cidrs.setdefault(we.port_mapping_id, []).append(disp)
+            elif we.whitelist_group_id is not None and we.whitelist_group_id in readable_wg_ids:
+                matched_wg_cidrs.setdefault(we.whitelist_group_id, []).append(disp)
+
+        if matched_wg_cidrs:
+            existing_wg_ids = {g.id for g in wg_rows}
+            for wgid, cidrs in matched_wg_cidrs.items():
+                wg = readable_wg_by_id.get(wgid)
+                if wg is None:
+                    continue
+                wg_hit_note[wg.id] = f"命中白名单 {', '.join(list(dict.fromkeys(cidrs))[:2])}"
+                if wg.id not in existing_wg_ids and len(wg_rows) < limit_per_group:
+                    wg_rows.append(wg)
+                    existing_wg_ids.add(wg.id)
+
+            if scoped_pm_ids:
+                link_rows = (
+                    await db.execute(
+                        select(
+                            PortMappingWhitelistGroup.port_mapping_id,
+                            PortMappingWhitelistGroup.whitelist_group_id,
+                        ).where(
+                            PortMappingWhitelistGroup.port_mapping_id.in_(scoped_pm_ids),
+                            PortMappingWhitelistGroup.whitelist_group_id.in_(
+                                set(matched_wg_cidrs.keys())
+                            ),
+                        )
+                    )
+                ).all()
+                for pmid, wgid in link_rows:
+                    matched_direct_pm_cidrs.setdefault(pmid, []).extend(
+                        matched_wg_cidrs.get(wgid, [])
+                    )
+
+        if matched_direct_pm_cidrs:
+            existing_pm_ids = {p.id for p in pm_rows}
+            extra_pms = list(
+                (
+                    await db.execute(
+                        pm_base_stmt.where(PortMapping.id.in_(set(matched_direct_pm_cidrs.keys())))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for pm in extra_pms:
+                cidrs = list(dict.fromkeys(matched_direct_pm_cidrs[pm.id]))[:2]
+                pm_hit_note[pm.id] = f"白名单命中 {', '.join(cidrs)}"
+                if pm.id not in existing_pm_ids and len(pm_rows) < limit_per_group:
+                    pm_rows.append(pm)
+                    existing_pm_ids.add(pm.id)
+
     all_gids = (
         {r.group_id for r in ip_rows if r.group_id}
         | {r.group_id for r in url_rows if r.group_id}
@@ -163,6 +316,8 @@ async def global_search(
         | {r.group_id for r in svc_rows if r.group_id}
         | {r.group_id for r in cl_rows if r.group_id}
         | {r.group_id for r in sub_rows if r.group_id}
+        | {r.group_id for r in pm_rows if r.group_id}
+        | {r.group_id for r in wg_rows if r.group_id}
         | {gid for _, _, gid in nic_rows if gid}
     )
     gnames = await load_group_names(db, all_gids)
@@ -318,6 +473,50 @@ async def global_search(
                         group_name=gnames.get(r.group_id) if r.group_id else None,
                     )
                     for r in sub_rows
+                ],
+            )
+        )
+
+    if pm_rows:
+        groups.append(
+            SearchGroup(
+                entity_type="port_mapping",
+                label="端口映射",
+                items=[
+                    SearchHit(
+                        entity_type="port_mapping",
+                        id=r.id,
+                        title=r.name,
+                        subtitle=(
+                            f"{format_endpoint(normalize_endpoint_addr(r.public_ip_text), r.public_port_start, r.public_port_end)}"
+                            f" -> {format_endpoint(normalize_endpoint_addr(r.private_ip_text), r.private_port_start, r.private_port_end)}"
+                            + (f" · {pm_hit_note[r.id]}" if r.id in pm_hit_note else "")
+                        ),
+                        badge=r.protocol.upper(),
+                        status=r.status,
+                        group_name=gnames.get(r.group_id) if r.group_id else None,
+                    )
+                    for r in pm_rows
+                ],
+            )
+        )
+
+    if wg_rows:
+        groups.append(
+            SearchGroup(
+                entity_type="whitelist_group",
+                label="白名单地址组",
+                items=[
+                    SearchHit(
+                        entity_type="whitelist_group",
+                        id=r.id,
+                        title=r.name,
+                        subtitle=wg_hit_note.get(r.id) or r.description or r.code or "可复用白名单地址组",
+                        badge="公共" if r.group_id is None else "分组私有",
+                        status="active",
+                        group_name=gnames.get(r.group_id) if r.group_id else None,
+                    )
+                    for r in wg_rows
                 ],
             )
         )

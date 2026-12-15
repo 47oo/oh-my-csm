@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import MappingRiskCards from '@/components/MappingRiskCards.vue'
+import { computed, onMounted, ref } from 'vue'
 import { useMessage } from 'naive-ui'
 import { enhancedDashboardApi, type DashboardEnhanced } from '@/api/m3'
 import { useAuthStore } from '@/stores/auth'
+import type { AssetEntityType } from '@/api/assets'
 import { extractErrorMessage } from '@/api/client'
 import AssetDetailDrawer from '@/components/AssetDetailDrawer.vue'
 
@@ -11,8 +13,22 @@ const message = useMessage()
 const loading = ref(false)
 const summary = ref<DashboardEnhanced | null>(null)
 
-const urlDrawerOpen = ref(false)
-const inspectUrlId = ref<number | null>(null)
+const mappingCounts = computed(() => {
+  const groups = summary.value?.standalone_group_risk_counts ?? {}
+  return Object.fromEntries(Object.entries(summary.value?.port_mapping_risk_counts ?? {}).map(
+    ([key, total]) => [key, total - (groups[key as keyof typeof groups] ?? 0)],
+  ))
+})
+
+const detailDrawerOpen = ref(false)
+const inspectType = ref<AssetEntityType | null>(null)
+const inspectId = ref<number | null>(null)
+
+function openInspect(type: AssetEntityType, id: number) {
+  inspectType.value = type
+  inspectId.value = id
+  detailDrawerOpen.value = true
+}
 
 const assetCards = [
   { key: 'clusters', label: '集群', path: '/clusters' },
@@ -22,6 +38,7 @@ const assetCards = [
   { key: 'ips', label: 'IP 地址', path: '/ips' },
   { key: 'services', label: '服务', path: '/services' },
   { key: 'urls', label: 'URL 入口', path: '/urls' },
+  { key: 'port_mappings', label: '端口映射', path: '/port-mappings' },
 ]
 
 async function loadSummary() {
@@ -74,7 +91,7 @@ onMounted(loadSummary)
     </n-card>
 
     <n-spin :show="loading">
-      <n-grid cols="2 s:4 m:7" responsive="screen" :x-gap="12" :y-gap="12">
+      <n-grid cols="2 s:4 m:8" responsive="screen" :x-gap="12" :y-gap="12">
         <n-gi v-for="card in assetCards" :key="card.key">
           <n-card size="small" hoverable class="cursor-pointer" @click="$router.push(card.path)">
             <n-statistic :label="card.label" :value="summary?.counts?.[card.key] ?? 0" />
@@ -120,7 +137,7 @@ onMounted(loadSummary)
               v-for="u in summary.expiring_urls"
               :key="u.id"
               class="p-2 rounded border border-gray-100 hover:border-amber-400 cursor-pointer flex items-center justify-between text-xs"
-              @click="() => { inspectUrlId = u.id; urlDrawerOpen = true }"
+              @click="openInspect('url', u.id)"
             >
               <div class="min-w-0">
                 <div class="font-medium truncate">{{ u.name }}</div>
@@ -182,6 +199,35 @@ onMounted(loadSummary)
       </n-gi>
     </n-grid>
 
+    <n-card title="公网端口映射与白名单风险提醒" size="small">
+      <MappingRiskCards
+        :counts="mappingCounts"
+        @select="flag => $router.push({ path: '/port-mappings', query: { risk_flag: flag } })"
+      />
+      <MappingRiskCards
+        v-if="summary?.standalone_group_risk_counts?.any_risk"
+        standalone
+        :counts="summary.standalone_group_risk_counts"
+        @select="flag => $router.push({ path: '/port-mappings', query: { tab: 'groups', risk_flag: flag } })"
+      />
+      <div v-if="summary?.port_mapping_risks?.length" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+        <div
+          v-for="pm in summary.port_mapping_risks"
+          :key="pm.entity_type + pm.id"
+          class="p-2.5 rounded border border-amber-200 bg-amber-50/40 hover:border-amber-400 cursor-pointer space-y-1 text-xs transition"
+          @click="openInspect(pm.entity_type, pm.id)"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <span class="font-medium text-gray-800 truncate">{{ pm.name }}</span>
+            <n-tag size="tiny" type="info" class="shrink-0">{{ pm.entity_type === 'whitelist_group' ? '地址组' : pm.protocol.toUpperCase() }}</n-tag>
+          </div>
+          <div class="text-gray-600 font-mono truncate">{{ pm.public_endpoint }}</div>
+          <div class="text-amber-700 truncate" :title="pm.risk_summary">{{ pm.risk_summary }}</div>
+        </div>
+      </div>
+      <n-empty v-else description="当前公网端口映射与白名单配置无风险告警" size="small" />
+    </n-card>
+
     <n-card title="近期操作审计动态" size="small">
       <template #header-extra>
         <n-button text type="primary" @click="$router.push('/audit')">查看全部</n-button>
@@ -201,6 +247,6 @@ onMounted(loadSummary)
       />
     </n-card>
 
-    <AssetDetailDrawer v-model:show="urlDrawerOpen" entity-type="url" :entity-id="inspectUrlId" />
+    <AssetDetailDrawer v-model:show="detailDrawerOpen" :entity-type="inspectType" :entity-id="inspectId" />
   </div>
 </template>

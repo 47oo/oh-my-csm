@@ -11,6 +11,7 @@ from app.core.database import get_db
 from app.core.permissions import AuthContext, get_current_auth
 from app.core.security import utc_now
 from app.models.assets import (
+    NIC,
     Cluster,
     ClusterDevice,
     Device,
@@ -43,6 +44,7 @@ from app.services.assets import (
     sync_entity_tags,
 )
 from app.services.audit import record_audit
+from app.services.port_mappings import build_related_port_mapping_cards
 from app.services.scope import (
     apply_scope_filter,
     is_card_restricted,
@@ -258,13 +260,35 @@ async def get_cluster_detail(
         .all()
     )
 
+    device_ids = [device.id for device, _ in dev_rows]
+    nic_ids = select(NIC.id).where(NIC.device_id.in_(device_ids), NIC.deleted_at.is_(None))
+    vip_ids = select(IPVIPBinding.ip_id).where(
+        IPVIPBinding.target_type == "nic", IPVIPBinding.target_id.in_(nic_ids)
+    )
+    ip_ids = {v.id for v in vip_rows}
+    ip_ids.update(
+        await db.scalars(
+            select(IPAddress.id).where(
+                IPAddress.deleted_at.is_(None),
+                or_(IPAddress.nic_id.in_(nic_ids), IPAddress.id.in_(vip_ids)),
+            )
+        )
+    )
+
     # Services via ServiceEndpoint
     svc_rows = list(
         (
             await db.execute(
                 select(Service)
                 .join(ServiceEndpoint, ServiceEndpoint.service_id == Service.id)
-                .where(ServiceEndpoint.cluster_id == cluster.id, Service.deleted_at.is_(None))
+                .where(
+                    or_(
+                        ServiceEndpoint.cluster_id == cluster.id,
+                        ServiceEndpoint.device_id.in_(device_ids),
+                        ServiceEndpoint.ip_id.in_(ip_ids),
+                    ),
+                    Service.deleted_at.is_(None),
+                )
                 .distinct()
             )
         )
@@ -332,11 +356,17 @@ async def get_cluster_detail(
         .all()
     )
 
+    pm_cards = await build_related_port_mapping_cards(
+        db, scope, cluster_id=cluster.id, device_ids=device_ids, ip_ids=list(ip_ids),
+        service_ids=[s.id for s in svc_rows],
+    )
+
     return ClusterDetailOut(
         **base_out.model_dump(),
         devices=device_cards,
         vips=vip_cards,
         services=service_cards,
+        port_mappings=pm_cards,
         recent_audits=[AuditLogOut.model_validate(a) for a in audits],
     )
 

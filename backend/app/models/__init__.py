@@ -15,6 +15,12 @@ from app.models.assets import (
 from app.models.audit import AuditLog, ImportBatch
 from app.models.auth import ApiToken, ClusterACL, RevokedToken, Role, User, UserGroupRole
 from app.models.credentials import Credential
+from app.models.port_mappings import (
+    PortMapping,
+    PortMappingWhitelistGroup,
+    WhitelistEntry,
+    WhitelistGroup,
+)
 from app.models.system import DictItem, EntityTag, NetworkZone, OpsGroup, Tag
 
 __all__ = [
@@ -33,6 +39,8 @@ __all__ = [
     "ImportBatch",
     "NetworkZone",
     "OpsGroup",
+    "PortMapping",
+    "PortMappingWhitelistGroup",
     "RevokedToken",
     "Role",
     "Service",
@@ -42,4 +50,6 @@ __all__ = [
     "UrlEntry",
     "User",
     "UserGroupRole",
+    "WhitelistEntry",
+    "WhitelistGroup",
 ]

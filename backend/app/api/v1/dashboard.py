@@ -14,15 +14,30 @@ from app.core.security import utc_now
 from app.models.assets import NIC, Cluster, Device, IPAddress, Service, Subnet, UrlEntry
 from app.models.audit import AuditLog
 from app.models.auth import Role, User
+from app.models.port_mappings import (
+    PortMapping,
+    WhitelistGroup,
+)
 from app.models.system import DictItem, NetworkZone, OpsGroup, Tag
 from app.schemas.m3 import (
     DashboardEnhancedOut,
     DuplicateHostnameAlert,
     ExpiringUrlAlert,
+    PortMappingRiskAlert,
     TopSubnetAlert,
 )
 from app.schemas.system import AuditLogOut
 from app.services.assets import find_duplicate_hostname_alerts, subnet_capacity
+from app.services.port_mappings import (
+    RISK_FLAG_LABELS,
+    apply_whitelist_group_read_filter,
+    evaluate_mapping_risks,
+    format_endpoint,
+    load_mapping_whitelist_context,
+    normalize_endpoint_addr,
+    risk_counts,
+    standalone_group_risks,
+)
 from app.services.scope import (
     ResolvedScope,
     apply_audit_scope_filter,
@@ -61,6 +76,11 @@ async def get_dashboard_summary(
     nic_stmt = apply_scope_filter(nic_stmt, Device, "device", scope)
     nic_count = int((await db.execute(select(func.count()).select_from(nic_stmt.subquery()))).scalar_one())
 
+    wg_stmt = apply_whitelist_group_read_filter(
+        select(WhitelistGroup).where(WhitelistGroup.deleted_at.is_(None)), auth
+    )
+    wg_count = int((await db.execute(select(func.count()).select_from(wg_stmt.subquery()))).scalar_one())
+
     counts = {
         "clusters": await _scoped_count(db, scope, Cluster, "cluster"),
         "devices": await _scoped_count(db, scope, Device, "device"),
@@ -69,6 +89,8 @@ async def get_dashboard_summary(
         "ips": await _scoped_count(db, scope, IPAddress, "ip"),
         "services": await _scoped_count(db, scope, Service, "service"),
         "urls": await _scoped_count(db, scope, UrlEntry, "url"),
+        "port_mappings": await _scoped_count(db, scope, PortMapping, "port_mapping"),
+        "whitelist_groups": wg_count,
         "groups": group_count,
         "users": int(
             (await db.execute(select(func.count()).select_from(User).where(User.deleted_at.is_(None)))).scalar_one()
@@ -226,6 +248,83 @@ async def get_dashboard_summary(
         DuplicateHostnameAlert(hostname=h, count=int(c)) for h, c in dup_rows
     ]
 
+    # 4.5 Port mapping & whitelist risk alerts (mappings + standalone unattached whitelist groups)
+    pm_rows = list(
+        (
+            await db.execute(
+                apply_scope_filter(
+                    select(PortMapping).where(
+                        PortMapping.deleted_at.is_(None), PortMapping.status != "disabled"
+                    ),
+                    PortMapping,
+                    "port_mapping",
+                    scope,
+                ).order_by(PortMapping.id.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    port_mapping_risks: list[PortMappingRiskAlert] = []
+    if pm_rows:
+        direct_by_pm, groups_by_pm = await load_mapping_whitelist_context(
+            db, [pm.id for pm in pm_rows], auth
+        )
+        pub_ip_ids = {p.public_ip_id for p in pm_rows if p.public_ip_id is not None}
+        pub_ip_map: dict[int, str] = {}
+        if pub_ip_ids:
+            pub_ip_map = {
+                iid: str(addr)
+                for iid, addr in (
+                    await db.execute(
+                        select(IPAddress.id, IPAddress.ip_address).where(
+                            IPAddress.id.in_(pub_ip_ids), IPAddress.deleted_at.is_(None)
+                        )
+                    )
+                ).all()
+            }
+
+        for pm in pm_rows:
+            risk = evaluate_mapping_risks(
+                pm, direct_by_pm.get(pm.id, []), groups_by_pm.get(pm.id, []), now=now, auth=auth
+            )
+            if risk.risk_flags:
+                pub_addr = normalize_endpoint_addr(
+                    pub_ip_map.get(pm.public_ip_id) if pm.public_ip_id else pm.public_ip_text
+                )
+                port_mapping_risks.append(
+                    PortMappingRiskAlert(
+                        entity_type="port_mapping",
+                        id=pm.id,
+                        name=pm.name,
+                        public_endpoint=format_endpoint(
+                            pub_addr, pm.public_port_start, pm.public_port_end
+                        ),
+                        protocol=pm.protocol,
+                        access_policy=pm.access_policy,
+                        risk_flags=risk.risk_flags,
+                        risk_summary=risk.risk_summary,
+                        expires_at=pm.expires_at,
+                    )
+                )
+
+    standalone = await standalone_group_risks(db, auth, scope, now)
+    for wg, flags in standalone:
+        port_mapping_risks.append(
+            PortMappingRiskAlert(
+                entity_type="whitelist_group",
+                id=wg.id,
+                name=wg.name,
+                public_endpoint="独立白名单地址组",
+                protocol="group",
+                access_policy="whitelist_only",
+                risk_flags=flags,
+                risk_summary="；".join(RISK_FLAG_LABELS[f] for f in flags),
+            )
+        )
+    port_mapping_risk_counts = risk_counts(alert.risk_flags for alert in port_mapping_risks)
+    port_mapping_risks = port_mapping_risks[:15]
+
     # 5. Recent scoped audits (actor ∪ group ∪ cluster-penetrated)
     audit_stmt = select(AuditLog)
     if not auth.has_global_permission("audit:read"):
@@ -248,5 +347,8 @@ async def get_dashboard_summary(
         expiring_urls=expiring_urls,
         incomplete_counts=incomplete_counts,
         duplicate_hostnames=duplicate_hostnames,
+        port_mapping_risk_counts=port_mapping_risk_counts,
+        standalone_group_risk_counts=risk_counts(flags for _, flags in standalone),
+        port_mapping_risks=port_mapping_risks,
         recent_audits=[AuditLogOut.model_validate(a) for a in recent_audits],
     )
